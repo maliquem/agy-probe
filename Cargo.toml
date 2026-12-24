@@ -1,8 +1,8 @@
 [package]
 name = "agy-probe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Pure-Rust headless Win32 crash, PE binary & offscreen window forensic inspector + MCP server"
+description = "Pure-Rust headless Win32 crash, PE binary, offscreen window & focusless UIA inspector + MCP server"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

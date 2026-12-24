@@ -20,6 +20,49 @@ pub type HDC = *mut c_void;
 pub type HBITMAP = *mut c_void;
 pub type HGDIOBJ = *mut c_void;
 pub type HMODULE = *mut c_void;
+pub type HINSTANCE = *mut c_void;
+pub type HICON = *mut c_void;
+pub type HCURSOR = *mut c_void;
+pub type HBRUSH = *mut c_void;
+pub type HMENU = *mut c_void;
+pub type ATOM = WORD;
+pub type HRESULT = i32;
+pub type BSTR = *mut u16;
+pub type ULONG = u32;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl GUID {
+    pub const fn from_u128(v: u128) -> Self {
+        let bytes = v.to_be_bytes();
+        Self {
+            data1: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            data2: u16::from_be_bytes([bytes[4], bytes[5]]),
+            data3: u16::from_be_bytes([bytes[6], bytes[7]]),
+            data4: [
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ],
+        }
+    }
+}
+
+// COM / OLE constants
+pub const S_OK: HRESULT = 0;
+pub const S_FALSE: HRESULT = 1;
+pub const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+pub const COINIT_MULTITHREADED: DWORD = 0x0;
+pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+
+// Process query constants
+pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const FALSE: BOOL = 0;
@@ -89,10 +132,33 @@ pub const WOW64_CONTEXT_FULL: DWORD =
 pub const PW_RENDERFULLCONTENT: UINT = 0x0000_0002;
 pub const BI_RGB: DWORD = 0;
 pub const DIB_RGB_COLORS: UINT = 0;
+pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_SETTEXT: UINT = 0x000C;
+pub const WM_PAINT: UINT = 0x000F;
 pub const WM_CLOSE: UINT = 0x0010;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
+pub const WM_COMMAND: UINT = 0x0111;
+pub const WM_TIMER: UINT = 0x0113;
+pub const BM_CLICK: UINT = 0x00F5;
+pub const SMTO_ABORTIFHUNG: UINT = 0x0002;
+pub const GA_ROOT: UINT = 2;
 pub const FILE_NAME_NORMALIZED: DWORD = 0x0;
+
+// Window styles & ShowWindow commands for hidden offscreen test fixtures (never activates/steals focus)
+pub const SW_SHOWNOACTIVATE: i32 = 4;
+pub const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
+pub const WS_CHILD: DWORD = 0x4000_0000;
+pub const WS_VISIBLE: DWORD = 0x1000_0000;
+pub const WS_BORDER: DWORD = 0x0080_0000;
+pub const WS_TABSTOP: DWORD = 0x0001_0000;
+pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
+pub const BS_PUSHBUTTON: DWORD = 0x0000_0000;
+pub const BS_AUTOCHECKBOX: DWORD = 0x0000_0003;
+pub const ES_LEFT: DWORD = 0x0000_0000;
+pub const ES_AUTOHSCROLL: DWORD = 0x0000_0080;
+pub const COLOR_WINDOW: usize = 5;
 
 // DbgHelp constants
 pub const SYMOPT_UNDNAME: DWORD = 0x0000_0002;
@@ -447,6 +513,99 @@ pub struct RECT {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct POINT {
+    pub x: LONG,
+    pub y: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: UINT,
+    pub wparam: WPARAM,
+    pub lparam: LPARAM,
+    pub time: DWORD,
+    pub pt: POINT,
+}
+
+impl Default for MSG {
+    fn default() -> Self {
+        Self {
+            hwnd: ptr::null_mut(),
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt: POINT::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub f_erase: BOOL,
+    pub rc_paint: RECT,
+    pub f_restore: BOOL,
+    pub f_inc_update: BOOL,
+    pub rgb_reserved: [u8; 32],
+}
+
+impl Default for PAINTSTRUCT {
+    fn default() -> Self {
+        Self {
+            hdc: ptr::null_mut(),
+            f_erase: 0,
+            rc_paint: RECT::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0u8; 32],
+        }
+    }
+}
+
+pub type WNDPROC = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WNDCLASSEXW {
+    pub cb_size: UINT,
+    pub style: UINT,
+    pub lpfn_wnd_proc: Option<WNDPROC>,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: HINSTANCE,
+    pub h_icon: HICON,
+    pub h_cursor: HCURSOR,
+    pub hbr_background: HBRUSH,
+    pub lpsz_menu_name: *const u16,
+    pub lpsz_class_name: *const u16,
+    pub h_icon_sm: HICON,
+}
+
+impl Default for WNDCLASSEXW {
+    fn default() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<Self>() as UINT,
+            style: 0,
+            lpfn_wnd_proc: None,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: ptr::null_mut(),
+            h_icon: ptr::null_mut(),
+            h_cursor: ptr::null_mut(),
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: ptr::null(),
+            h_icon_sm: ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct BITMAPINFOHEADER {
     pub bi_size: DWORD,
     pub bi_width: LONG,
@@ -576,6 +735,17 @@ unsafe extern "system" {
     pub fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
     pub fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const u8) -> *const c_void;
     pub fn OutputDebugStringW(lp_output_string: *const u16);
+    pub fn OpenProcess(
+        dw_desired_access: DWORD,
+        b_inherit_handle: BOOL,
+        dw_process_id: DWORD,
+    ) -> HANDLE;
+    pub fn QueryFullProcessImageNameW(
+        h_process: HANDLE,
+        dw_flags: DWORD,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -588,6 +758,7 @@ unsafe extern "system" {
     pub fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
     pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
     pub fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+    pub fn SetWindowTextW(hwnd: HWND, lp_string: *const u16) -> BOOL;
     pub fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
     pub fn GetClientRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
@@ -595,6 +766,55 @@ unsafe extern "system" {
     pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     pub fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: UINT) -> BOOL;
     pub fn PostMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> BOOL;
+    pub fn SendMessageTimeoutW(
+        hwnd: HWND,
+        msg: UINT,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        fu_flags: UINT,
+        u_timeout: UINT,
+        lpdw_result: *mut usize,
+    ) -> LRESULT;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn GetAncestor(hwnd: HWND, ga_flags: UINT) -> HWND;
+    pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
+    pub fn CreateWindowExW(
+        dw_ex_style: DWORD,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: DWORD,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: HWND,
+        h_menu: HMENU,
+        h_instance: HINSTANCE,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    pub fn DefWindowProcW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    pub fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> BOOL;
+    pub fn UpdateWindow(hwnd: HWND) -> BOOL;
+    pub fn DestroyWindow(hwnd: HWND) -> BOOL;
+    pub fn GetMessageW(
+        lp_msg: *mut MSG,
+        hwnd: HWND,
+        w_msg_filter_min: UINT,
+        w_msg_filter_max: UINT,
+    ) -> BOOL;
+    pub fn TranslateMessage(lp_msg: *const MSG) -> BOOL;
+    pub fn DispatchMessageW(lp_msg: *const MSG) -> LRESULT;
+    pub fn PostQuitMessage(n_exit_code: i32);
+    pub fn SetTimer(
+        hwnd: HWND,
+        n_id_event: usize,
+        u_elapse: UINT,
+        lp_timer_func: *const c_void,
+    ) -> usize;
+    pub fn KillTimer(hwnd: HWND, u_id_event: usize) -> BOOL;
+    pub fn BeginPaint(hwnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> BOOL;
+    pub fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -611,6 +831,27 @@ unsafe extern "system" {
     ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+    pub fn CreateSolidBrush(color: DWORD) -> HBRUSH;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    pub fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: DWORD) -> HRESULT;
+    pub fn CoUninitialize();
+    pub fn CoCreateInstance(
+        rclsid: *const GUID,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: DWORD,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    pub fn SysAllocStringLen(str_in: *const u16, ui: UINT) -> BSTR;
+    pub fn SysStringLen(pbstr: BSTR) -> UINT;
+    pub fn SysFreeString(bstr_string: BSTR);
 }
 
 /// Owned Win32 `HANDLE` that automatically calls `CloseHandle` on drop.
@@ -656,6 +897,27 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
 pub fn from_wide(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
+}
+
+/// Queries the executable basename (e.g., `"windowsterminal.exe"`) for `pid` without elevated rights.
+pub fn query_process_image_basename(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION requests minimal read-only process metadata.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    let handle = OwnedHandle::new(raw)?;
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as DWORD;
+    // SAFETY: handle is valid for the duration of this call; buf has `len` UTF-16 code units.
+    let ok = unsafe { QueryFullProcessImageNameW(handle.raw(), 0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = from_wide(&buf[..(len as usize).min(buf.len())]);
+    std::path::Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 type IsWow64ProcessFn = unsafe extern "system" fn(HANDLE, *mut BOOL) -> BOOL;
@@ -883,6 +1145,10 @@ mod tests {
         assert_eq!(size_of::<DEBUG_EVENT>(), 176);
         assert_eq!(size_of::<BITMAPINFOHEADER>(), 40);
         assert_eq!(offset_of!(SYMBOL_INFOW, name), 84);
+        assert_eq!(size_of::<GUID>(), 16);
+        assert_eq!(size_of::<WNDCLASSEXW>(), 80);
+        assert_eq!(size_of::<MSG>(), 48);
+        assert_eq!(size_of::<PAINTSTRUCT>(), 72);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod debugger;
 pub mod mcp;
 pub mod pe;
+pub mod uia;
 pub mod win32_ffi;
 pub mod window;
 

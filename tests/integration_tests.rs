@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -11,6 +13,8 @@ use agy_probe::mcp;
 use agy_probe::pe::{
     self, BinaryInspectOptions, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
 };
+use agy_probe::uia::{self, UiActOptions, UiTreeOptions};
+use agy_probe::win32_ffi::{CREATE_NO_WINDOW, GetForegroundWindow, PostMessageW, WM_CLOSE};
 use agy_probe::window::{self, WindowInspectOptions};
 
 /// Minimal valid PE32 (x86) or PE32+ (x64) builder for deterministic unit/integration fixtures.
@@ -578,9 +582,18 @@ fn mcp_newline_and_content_length_framing() {
 
     let r_list: Value = serde_json::from_str(lines[2]).unwrap();
     let tools = r_list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 5);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["probe_binary", "probe_run", "probe_window"]);
+    assert_eq!(
+        names,
+        vec![
+            "probe_binary",
+            "probe_run",
+            "probe_window",
+            "probe_ui_tree",
+            "probe_ui_act"
+        ]
+    );
 
     let r_bin: Value = serde_json::from_str(lines[3]).unwrap();
     assert_eq!(r_bin["result"]["isError"], false);
@@ -611,6 +624,8 @@ fn mcp_newline_and_content_length_framing() {
     assert!(framed_str.contains("\"probe_binary\""));
     assert!(framed_str.contains("\"probe_run\""));
     assert!(framed_str.contains("\"probe_window\""));
+    assert!(framed_str.contains("\"probe_ui_tree\""));
+    assert!(framed_str.contains("\"probe_ui_act\""));
 }
 
 #[test]
@@ -742,4 +757,475 @@ fn pe_handles_empty_and_malformed_binaries_without_panicking() {
     assert!(!bad_rep.is_pe);
     assert_eq!(bad_rep.size_bytes, 64);
 }
+
+struct UiFixtureGuard {
+    child: Child,
+    hwnd_usize: usize,
+    hwnd_hex: String,
+    pid: u32,
+}
+
+impl UiFixtureGuard {
+    fn spawn(mode: &str) -> Self {
+        let mut child = Command::new(self_exe_path())
+            .args(["__self-test", mode])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn ui fixture");
+
+        let stdout = child.stdout.take().expect("fixture stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read READY line");
+        assert!(
+            line.starts_with("READY "),
+            "unexpected fixture handshake: '{line}'"
+        );
+        let mut hwnd_hex = String::new();
+        let mut pid = 0u32;
+        for part in line.split_whitespace() {
+            if let Some(h) = part.strip_prefix("hwnd=") {
+                hwnd_hex = h.to_string();
+            } else if let Some(p) = part.strip_prefix("pid=") {
+                pid = p.parse().expect("parse pid");
+            }
+        }
+        let hwnd_usize =
+            usize::from_str_radix(hwnd_hex.trim_start_matches("0x"), 16).expect("parse hwnd");
+        assert!(hwnd_usize != 0 && pid != 0, "invalid READY line: {line}");
+        Self {
+            child,
+            hwnd_usize,
+            hwnd_hex,
+            pid,
+        }
+    }
+}
+
+impl Drop for UiFixtureGuard {
+    fn drop(&mut self) {
+        if self.hwnd_usize != 0 {
+            // SAFETY: Post isolated WM_CLOSE to our own test fixture window.
+            unsafe {
+                let _ = PostMessageW(self.hwnd_usize as *mut std::ffi::c_void, WM_CLOSE, 0, 0);
+            }
+        }
+        for _ in 0..20 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn count_legacy_agent_desktop_snapshots() -> usize {
+    let Some(home) = std::env::var_os("USERPROFILE") else {
+        return 0;
+    };
+    let dir = PathBuf::from(home).join(".agent-desktop").join("snapshots");
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).count(),
+        Err(_) => 0,
+    }
+}
+
+#[test]
+fn probe_ui_tree_and_act_on_live_hidden_win32_fixture() {
+    let snapshots_before = count_legacy_agent_desktop_snapshots();
+    let fixture = UiFixtureGuard::spawn("ui_fixture");
+
+    // 1. Inspect UIA tree directly via Rust API
+    let tree = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        ..Default::default()
+    })
+    .expect("inspect_ui_tree on live fixture");
+
+    assert!(tree.untrusted_screen_data);
+    assert!(!tree.gpu_rendered_hint, "standard Win32 fixture must not flag gpu_rendered_hint: {tree:?}");
+    assert!(tree.client_uia_children >= 4, "expected >=4 client controls, got {}", tree.client_uia_children);
+    assert_eq!(tree.pid, fixture.pid);
+    assert!(
+        tree.nodes.iter().any(|n| n.role == "button" && n.name == "ApplyBtn" && n.node_ref.starts_with("@s")),
+        "missing ApplyBtn in nodes: {:?}",
+        tree.nodes
+    );
+    assert!(
+        tree.nodes.iter().any(|n| n.role == "edit" && (n.name == "SearchBox" || n.automation_id == "102")),
+        "missing SearchBox edit in nodes: {:?}",
+        tree.nodes
+    );
+    assert!(
+        tree.nodes.iter().any(|n| n.role == "checkbox" && n.name == "EnableOpt"),
+        "missing EnableOpt checkbox in nodes: {:?}",
+        tree.nodes
+    );
+    assert!(
+        tree.nodes.iter().any(|n| n.role == "text" && n.name == "clicked:0"),
+        "missing initial clicked:0 status label in nodes: {:?}",
+        tree.nodes
+    );
+
+    // Confirm foreground focus was NOT stolen by fixture or UIA walk
+    let fg_after_tree = unsafe { GetForegroundWindow() } as usize;
+    assert_ne!(
+        fg_after_tree, fixture.hwnd_usize,
+        "hidden fixture must never become foreground window"
+    );
+
+    // Verify root_ref subtree inspection works
+    let apply_node = tree
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "ApplyBtn")
+        .unwrap();
+    let sub_tree = uia::inspect_ui_tree(&UiTreeOptions {
+        root_ref: Some(apply_node.node_ref.clone()),
+        ..Default::default()
+    })
+    .expect("inspect_ui_tree by root_ref");
+    assert_eq!(sub_tree.nodes[0].name, "ApplyBtn");
+
+    // 2. Stateless probe_ui_act: set_value + get_value on SearchBox, toggle on EnableOpt, invoke on ApplyBtn
+    let set_rep = uia::act_on_ui_element(&UiActOptions {
+        action: "set_value".into(),
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        role: Some("edit".into()),
+        automation_id: Some("102".into()),
+        value: Some("hello-stateless".into()),
+        ..Default::default()
+    })
+    .expect("stateless set_value on SearchBox");
+    assert!(set_rep.ok);
+    assert_eq!(set_rep.value.as_deref(), Some("hello-stateless"));
+
+    let get_rep = uia::act_on_ui_element(&UiActOptions {
+        action: "get_value".into(),
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        role: Some("edit".into()),
+        automation_id: Some("102".into()),
+        ..Default::default()
+    })
+    .expect("stateless get_value on SearchBox");
+    assert_eq!(get_rep.value.as_deref(), Some("hello-stateless"));
+
+    let toggle_rep = uia::act_on_ui_element(&UiActOptions {
+        action: "toggle".into(),
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        role: Some("checkbox".into()),
+        name: Some("EnableOpt".into()),
+        ..Default::default()
+    })
+    .expect("stateless toggle on EnableOpt");
+    assert_eq!(toggle_rep.toggle_state.as_deref(), Some("on"));
+
+    let inv_rep = uia::act_on_ui_element(&UiActOptions {
+        action: "invoke".into(),
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        role: Some("button".into()),
+        name: Some("ApplyBtn".into()),
+        ..Default::default()
+    })
+    .expect("stateless invoke on ApplyBtn");
+    assert!(inv_rep.ok);
+
+    // Wait briefly for Win32 message queue to process WM_COMMAND and verify status label updated to clicked:1
+    let mut saw_clicked_1 = false;
+    for _ in 0..20 {
+        let status_rep = uia::act_on_ui_element(&UiActOptions {
+            action: "inspect".into(),
+            hwnd: Some(fixture.hwnd_hex.clone()),
+            automation_id: Some("104".into()),
+            ..Default::default()
+        })
+        .expect("inspect status label");
+        if status_rep.name == "clicked:1" {
+            saw_clicked_1 = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(saw_clicked_1, "expected status label to update to clicked:1 after focusless invoke");
+
+    // 3. Ref-based probe_ui_tree + probe_ui_act inside an MCP serve_io session
+    let mcp_tree_req = json!({
+        "jsonrpc": "2.0", "id": 100, "method": "tools/call",
+        "params": {
+            "name": "probe_ui_tree",
+            "arguments": { "hwnd": fixture.hwnd_hex }
+        }
+    });
+    let mut out1 = Vec::new();
+    mcp::serve_io(
+        Cursor::new(format!("{mcp_tree_req}\n").as_bytes()),
+        &mut out1,
+    )
+    .expect("mcp probe_ui_tree");
+    let r_tree: Value = serde_json::from_slice(&out1).expect("parse mcp tree response");
+    assert_eq!(r_tree["result"]["isError"], false);
+    let compact_text = r_tree["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        compact_text.len() < 1200,
+        "probe_ui_tree compact text must stay <~300 tokens, got {} bytes: {compact_text}",
+        compact_text.len()
+    );
+    assert_eq!(
+        r_tree["result"]["structuredContent"]["untrusted_screen_data"],
+        true
+    );
+
+    let nodes = r_tree["result"]["structuredContent"]["nodes"]
+        .as_array()
+        .unwrap();
+    let edit_ref = nodes
+        .iter()
+        .find(|n| n["role"] == "edit")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let check_ref = nodes
+        .iter()
+        .find(|n| n["role"] == "checkbox")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let btn_ref = nodes
+        .iter()
+        .find(|n| n["role"] == "button" && n["name"] == "ApplyBtn")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let status_ref = nodes
+        .iter()
+        .find(|n| n["automation_id"] == "104")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let act_reqs = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {
+                "name": "probe_ui_act",
+                "arguments": { "action": "set_value", "element_ref": edit_ref, "value": "hello-mcp-ref" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+            "params": {
+                "name": "probe_ui_act",
+                "arguments": { "action": "toggle", "element_ref": check_ref }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+            "params": {
+                "name": "probe_ui_act",
+                "arguments": { "action": "invoke", "element_ref": btn_ref }
+            }
+        })
+    );
+    let mut out2 = Vec::new();
+    mcp::serve_io(Cursor::new(act_reqs.as_bytes()), &mut out2).expect("mcp probe_ui_act batch");
+    let act_str = String::from_utf8(out2).unwrap();
+    let act_lines: Vec<&str> = act_str.lines().collect();
+    assert_eq!(act_lines.len(), 3);
+
+    let r_set: Value = serde_json::from_str(act_lines[0]).unwrap();
+    assert_eq!(r_set["result"]["isError"], false);
+    assert_eq!(
+        r_set["result"]["structuredContent"]["value"],
+        "hello-mcp-ref"
+    );
+
+    let r_tog: Value = serde_json::from_str(act_lines[1]).unwrap();
+    assert_eq!(r_tog["result"]["isError"], false);
+    assert_eq!(r_tog["result"]["structuredContent"]["toggle_state"], "off");
+
+    let r_inv: Value = serde_json::from_str(act_lines[2]).unwrap();
+    assert_eq!(r_inv["result"]["isError"], false);
+
+    // Confirm status label incremented to clicked:2 via ref-based inspect
+    let mut saw_clicked_2 = false;
+    for _ in 0..20 {
+        let st = uia::act_on_ui_element(&UiActOptions {
+            action: "inspect".into(),
+            element_ref: Some(status_ref.clone()),
+            ..Default::default()
+        })
+        .expect("inspect status ref");
+        if st.name == "clicked:2" {
+            saw_clicked_2 = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(saw_clicked_2, "expected clicked:2 after MCP ref-based invoke");
+
+    // Verify interactive_only alone excludes non-interactive root window and static text
+    let interactive = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        interactive_only: true,
+        ..Default::default()
+    })
+    .expect("interactive_only inspect_ui_tree");
+    assert!(
+        !interactive.nodes.iter().any(|n| n.role == "window" || n.role == "text"),
+        "interactive_only must exclude root window and static text: {:?}",
+        interactive.nodes
+    );
+    assert!(interactive.nodes.iter().any(|n| n.name == "ApplyBtn"));
+    assert!(interactive.nodes.iter().any(|n| n.role == "edit"));
+    assert!(interactive.nodes.iter().any(|n| n.role == "checkbox"));
+
+    // Verify interactive_only + role + name_contains filters
+    let buttons_only = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        interactive_only: true,
+        role: Some("button".into()),
+        name_contains: Some("apply".into()),
+        ..Default::default()
+    })
+    .expect("filtered inspect_ui_tree");
+    assert_eq!(buttons_only.nodes.len(), 1);
+    assert_eq!(buttons_only.nodes[0].name, "ApplyBtn");
+
+    // Verify truncated tree (max_nodes=1) does NOT falsely set gpu_rendered_hint=true
+    let trunc_tree = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        max_nodes: Some(1),
+        ..Default::default()
+    })
+    .expect("truncated inspect_ui_tree");
+    assert!(trunc_tree.truncated);
+    assert!(
+        !trunc_tree.gpu_rendered_hint,
+        "truncated walk must not emit false-positive gpu_rendered_hint"
+    );
+
+    // Verify focusless post_key works on fixture without stealing focus
+    let pk_rep = uia::act_on_ui_element(&UiActOptions {
+        action: "post_key".into(),
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        vk_code: Some(0x09), // VK_TAB
+        ..Default::default()
+    })
+    .expect("post_key on fixture");
+    assert!(pk_rep.ok);
+    assert!(pk_rep.mechanism.contains("PostMessageW"));
+
+    // Confirm foreground window must still not be the fixture
+    let fg_end = unsafe { GetForegroundWindow() } as usize;
+    assert_ne!(
+        fg_end, fixture.hwnd_usize,
+        "focusless actions must never steal foreground focus"
+    );
+
+    // Zero plaintext snapshot files written to ~/.agent-desktop/snapshots
+    let snapshots_after = count_legacy_agent_desktop_snapshots();
+    assert_eq!(
+        snapshots_before, snapshots_after,
+        "agy-probe must NEVER write snapshot files to ~/.agent-desktop/snapshots"
+    );
+}
+
+#[test]
+fn probe_ui_tree_gpu_empty_window_fallback_capture() {
+    let fixture = UiFixtureGuard::spawn("ui_empty_fixture");
+    let tmp = TempDir::new().expect("tempdir");
+    let png = tmp.path().join("gpu_fallback.png");
+
+    let tree = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        fallback_capture_png: Some(png.clone()),
+        ..Default::default()
+    })
+    .expect("inspect_ui_tree on empty GPU fixture");
+
+    assert!(tree.untrusted_screen_data);
+    assert!(
+        tree.gpu_rendered_hint,
+        "childless window must set gpu_rendered_hint=true: {tree:?}"
+    );
+    assert!(tree.client_uia_children < 3);
+    let cap = tree.fallback_capture.expect("fallback_capture info");
+    assert!(png.is_file(), "fallback PNG must exist at {png:?}");
+    assert!(cap.width > 0 && cap.height > 0);
+    assert!(
+        !cap.blank_or_solid,
+        "custom-painted empty fixture PNG should not be solid/blank: {cap:?}"
+    );
+
+    // Also verify auto_vision_fallback writes default %TEMP%\agy-probe-ui-<hwnd>.png
+    let auto_tree = uia::inspect_ui_tree(&UiTreeOptions {
+        hwnd: Some(fixture.hwnd_hex.clone()),
+        auto_vision_fallback: true,
+        ..Default::default()
+    })
+    .expect("inspect_ui_tree auto_vision_fallback");
+    assert!(auto_tree.gpu_rendered_hint);
+    let auto_cap = auto_tree.fallback_capture.expect("auto fallback capture");
+    let auto_path = PathBuf::from(&auto_cap.png_path);
+    assert!(auto_path.is_file());
+    let _ = std::fs::remove_file(&auto_path);
+}
+
+#[test]
+fn probe_ui_act_policy_denied_guardrail() {
+    // Deterministic unit-level check across terminal, IDE, and browser targets
+    let err = uia::check_target_policy(
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "Windows PowerShell",
+        Some("WindowsTerminal.exe"),
+        "invoke",
+        false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("POLICY_DENIED"), "err={err}");
+
+    let err_ide = uia::check_target_policy(
+        "Chrome_WidgetWin_1",
+        "agy-probe - Antigravity",
+        Some("Antigravity.exe"),
+        "set_value",
+        false,
+    )
+    .unwrap_err();
+    assert!(err_ide.to_string().contains("POLICY_DENIED"), "err={err_ide}");
+
+    // Live check: if any restricted terminal/IDE/browser window is open on desktop,
+    // probe_ui_act must refuse mutating post_key with POLICY_DENIED without touching it.
+    let desktop = window::inspect_window(&WindowInspectOptions::default()).expect("enum windows");
+    if let Some(restricted) = desktop.windows.iter().find(|w| {
+        let cls = w.class_name.to_ascii_lowercase();
+        cls == "cascadia_hosting_window_class"
+            || cls == "consolewindowclass"
+            || cls == "mintty"
+            || (cls == "chrome_widgetwin_1"
+                && ["code", "antigravity", "cursor", "chrome", "edge", "brave"]
+                    .iter()
+                    .any(|t| w.title.to_ascii_lowercase().contains(t)))
+    }) {
+        let res = uia::act_on_ui_element(&UiActOptions {
+            action: "post_key".into(),
+            hwnd: Some(restricted.hwnd_hex.clone()),
+            vk_code: Some(0x10),
+            allow_restricted_target: false,
+            ..Default::default()
+        });
+        let msg = res.expect_err("restricted live window must return POLICY_DENIED").to_string();
+        assert!(msg.contains("POLICY_DENIED"), "unexpected error: {msg}");
+    }
+}
+
 

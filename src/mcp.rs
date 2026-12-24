@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::debugger::{self, RunOptions};
 use crate::pe::{self, BinaryInspectOptions};
+use crate::uia::{self, UiActOptions, UiTreeOptions};
 use crate::window::{self, WindowInspectOptions};
 use crate::{ProbeError, Result};
 
@@ -63,6 +64,16 @@ fn truncate_str_tail(s: &str, max_chars: usize) -> String {
     }
     let tail: String = s.chars().skip(count - max_chars).collect();
     format!("...{tail}")
+}
+
+fn truncate_str_head(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
 }
 
 fn compact_summary_for_tool(tool_name: &str, full: &Value) -> String {
@@ -143,6 +154,66 @@ fn compact_summary_for_tool(tool_name: &str, full: &Value) -> String {
             "probe_window" => {
                 if let Some(Value::Array(wins)) = obj.get_mut("windows") {
                     wins.truncate(6);
+                }
+            }
+            "probe_ui_tree" => {
+                if let Some(Value::String(t)) = obj.get_mut("title") {
+                    *t = truncate_str_head(t, 64);
+                }
+                if let Some(Value::Object(av)) = obj.get_mut("agy_vision") {
+                    av.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "available" | "ok" | "verdict" | "error" | "timed_out" | "exit_code"
+                        )
+                    });
+                }
+                if let Some(Value::Array(nodes)) = obj.get_mut("nodes") {
+                    let total = nodes.len();
+                    let slim: Vec<Value> = nodes
+                        .iter()
+                        .take(8)
+                        .map(|n| {
+                            let mut item = Map::new();
+                            if let Some(r) = n.get("ref").and_then(Value::as_str) {
+                                item.insert("r".into(), json!(r));
+                            }
+                            if let Some(k) = n.get("role").and_then(Value::as_str) {
+                                item.insert("k".into(), json!(k));
+                            }
+                            if let Some(nm) = n.get("name").and_then(Value::as_str) {
+                                if !nm.is_empty() {
+                                    item.insert("n".into(), json!(truncate_str_head(nm, 32)));
+                                }
+                            }
+                            if let Some(aid) = n.get("automation_id").and_then(Value::as_str) {
+                                if !aid.is_empty() {
+                                    item.insert("a".into(), json!(truncate_str_head(aid, 20)));
+                                }
+                            }
+                            if let Some(v) = n.get("value").and_then(Value::as_str) {
+                                if !v.is_empty() {
+                                    item.insert("v".into(), json!(truncate_str_head(v, 24)));
+                                }
+                            }
+                            if let Some(t) = n.get("toggle_state").and_then(Value::as_str) {
+                                item.insert("t".into(), json!(t));
+                            }
+                            Value::Object(item)
+                        })
+                        .collect();
+                    *nodes = slim;
+                    if total > 8 {
+                        obj.insert("nodes_omitted".into(), json!(total - 8));
+                    }
+                }
+            }
+            "probe_ui_act" => {
+                if let Some(Value::String(v)) = obj.get_mut("value") {
+                    *v = truncate_str_head(v, 120);
+                }
+                if let Some(Value::String(n)) = obj.get_mut("name") {
+                    *n = truncate_str_head(n, 80);
                 }
             }
             _ => {}
@@ -284,6 +355,64 @@ fn tools_schema() -> Value {
                         "verbose": { "type": "boolean", "default": false, "description": "Return full uncompacted JSON in content[0].text." }
                     }
                 }
+            },
+            {
+                "name": "probe_ui_tree",
+                "description": "Inspect a Win32 window's UI Automation (IUIAutomation) tree without stealing focus, minting @s<snap>:e<id> refs strictly in an in-memory ring buffer (zero plaintext snapshot files on disk). Auto-flags GPU/custom-rendered windows (<3 UIA client children) with optional offscreen PrintWindow PNG + agy-vision fallback.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "hwnd": { "type": "string", "description": "Target HWND in hex (0x...) or decimal." },
+                        "pid": { "type": "integer", "description": "Target process ID." },
+                        "title_contains": { "type": "string", "description": "Case-insensitive window title substring." },
+                        "class_contains": { "type": "string", "description": "Case-insensitive window class substring." },
+                        "root_ref": { "type": "string", "description": "Optional in-memory snapshot ref ('@s1:e3') to inspect a subtree." },
+                        "include_hidden": { "type": "boolean", "description": "Include hidden top-level windows when resolving by title/class." },
+                        "max_depth": { "type": "integer", "default": 5, "minimum": 1, "maximum": 16 },
+                        "max_nodes": { "type": "integer", "default": 150, "minimum": 1, "maximum": 1000 },
+                        "skeleton": { "type": "boolean", "default": false, "description": "Shallow structural pass (defaults max_depth to 2)." },
+                        "raw_view": { "type": "boolean", "default": false, "description": "Use RawViewWalker instead of ControlViewWalker." },
+                        "interactive_only": { "type": "boolean", "default": false, "description": "Return only interactive control types (buttons, edits, checkboxes, etc.)." },
+                        "role": { "type": "string", "description": "Filter nodes by clean role name (e.g., button, edit, checkbox)." },
+                        "name_contains": { "type": "string", "description": "Filter nodes by element name substring (or exact when exact_name=true)." },
+                        "exact_name": { "type": "boolean", "default": false, "description": "Require exact case-insensitive match for name_contains." },
+                        "fallback_capture_png": { "type": "string", "description": "Optional PNG path for offscreen PrintWindow fallback capture." },
+                        "auto_vision_fallback": { "type": "boolean", "default": false, "description": "Automatically capture offscreen PNG into %TEMP% when gpu_rendered_hint is true." },
+                        "check_agy_vision": { "type": "boolean", "default": false, "description": "Run agy-vision check-l10n on the fallback PNG when captured." },
+                        "verbose": { "type": "boolean", "default": false, "description": "Return full uncompacted JSON in content[0].text." }
+                    }
+                }
+            },
+            {
+                "name": "probe_ui_act",
+                "description": "Perform focusless UI Automation or targeted Win32 actions (get_value, inspect, invoke, click, set_value, toggle, select, expand, collapse, post_key) by @s<snap>:e<id> ref or stateless selectors. Never steals focus or moves the cursor; blocks terminal/IDE/browser self-injection with POLICY_DENIED unless allow_restricted_target=true.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["get_value", "inspect", "invoke", "click", "set_value", "toggle", "select", "expand", "collapse", "post_key"],
+                            "description": "Focusless UI action to execute."
+                        },
+                        "element_ref": { "type": "string", "description": "In-memory snapshot ref ('@s1:e3') from probe_ui_tree." },
+                        "hwnd": { "type": "string", "description": "Target HWND in hex (0x...) or decimal for stateless lookup." },
+                        "pid": { "type": "integer", "description": "Target PID for stateless lookup." },
+                        "title_contains": { "type": "string", "description": "Window title substring for stateless lookup." },
+                        "class_contains": { "type": "string", "description": "Window class substring for stateless lookup." },
+                        "include_hidden": { "type": "boolean" },
+                        "name": { "type": "string", "description": "Element name filter for stateless lookup." },
+                        "automation_id": { "type": "string", "description": "Exact UIA AutomationId for stateless lookup." },
+                        "role": { "type": "string", "description": "Element role filter (e.g., button, edit, checkbox) for stateless lookup." },
+                        "exact_name": { "type": "boolean", "default": false },
+                        "index": { "type": "integer", "default": 0, "minimum": 0, "description": "0-based index among matching elements." },
+                        "raw_view": { "type": "boolean", "default": false },
+                        "value": { "type": "string", "description": "Text value for set_value action." },
+                        "vk_code": { "type": "integer", "description": "Win32 virtual-key code for post_key action." },
+                        "allow_restricted_target": { "type": "boolean", "default": false, "description": "Explicitly override POLICY_DENIED guardrail on terminals/IDEs/browsers." },
+                        "verbose": { "type": "boolean", "default": false, "description": "Return full uncompacted JSON in content[0].text." }
+                    }
+                }
             }
         ]
     })
@@ -307,6 +436,14 @@ fn handle_tool_call(name: &str, args: Value) -> Value {
         "probe_window" => serde_json::from_value::<WindowInspectOptions>(args)
             .map_err(ProbeError::from)
             .and_then(|o| window::inspect_window(&o))
+            .and_then(|r| serde_json::to_value(r).map_err(ProbeError::from)),
+        "probe_ui_tree" => serde_json::from_value::<UiTreeOptions>(args)
+            .map_err(ProbeError::from)
+            .and_then(|o| uia::inspect_ui_tree(&o))
+            .and_then(|r| serde_json::to_value(r).map_err(ProbeError::from)),
+        "probe_ui_act" => serde_json::from_value::<UiActOptions>(args)
+            .map_err(ProbeError::from)
+            .and_then(|o| uia::act_on_ui_element(&o))
             .and_then(|r| serde_json::to_value(r).map_err(ProbeError::from)),
         other => Err(ProbeError::InvalidArg(format!("unknown tool: '{other}'"))),
     };

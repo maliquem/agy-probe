@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::ptr;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use clap::{Parser, Subcommand};
 
 use agy_probe::debugger::{self, RunOptions};
 use agy_probe::mcp;
 use agy_probe::pe::{self, BinaryInspectOptions};
-use agy_probe::win32_ffi::{OutputDebugStringW, to_wide_null};
+use agy_probe::uia::{self, UiActOptions, UiTreeOptions};
+use agy_probe::win32_ffi::*;
 use agy_probe::window::{self, WindowInspectOptions};
 
 #[derive(Parser)]
@@ -75,6 +78,78 @@ enum Commands {
         #[arg(long)]
         check_agy_vision: bool,
     },
+    /// Inspect a window's UI Automation tree without stealing focus (in-memory refs only)
+    UiTree {
+        #[arg(long)]
+        hwnd: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        class: Option<String>,
+        #[arg(long)]
+        root_ref: Option<String>,
+        #[arg(long)]
+        include_hidden: Option<bool>,
+        #[arg(long)]
+        max_depth: Option<usize>,
+        #[arg(long)]
+        max_nodes: Option<usize>,
+        #[arg(long)]
+        skeleton: bool,
+        #[arg(long)]
+        raw_view: bool,
+        #[arg(long)]
+        interactive_only: bool,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        exact_name: bool,
+        #[arg(long)]
+        fallback_capture_png: Option<PathBuf>,
+        #[arg(long)]
+        auto_vision_fallback: bool,
+        #[arg(long)]
+        check_agy_vision: bool,
+    },
+    /// Execute a focusless UI Automation or Win32 control action (invoke, set_value, toggle, etc.)
+    UiAct {
+        #[arg(long)]
+        action: String,
+        #[arg(long = "ref")]
+        element_ref: Option<String>,
+        #[arg(long)]
+        hwnd: Option<String>,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        class: Option<String>,
+        #[arg(long)]
+        include_hidden: Option<bool>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        automation_id: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        exact_name: bool,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long)]
+        raw_view: bool,
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        vk_code: Option<u16>,
+        #[arg(long)]
+        allow_restricted_target: bool,
+    },
     /// Run the MCP stdio server (newline & Content-Length framing)
     Mcp,
     /// Hidden self-test helper used by integration tests
@@ -89,6 +164,294 @@ fn trigger_access_violation() -> u8 {
     // SAFETY: Intentional invalid read at 0xDEAD strictly inside hidden `__self-test access_violation` mode.
     // Using `*const u8` (align 1) avoids Rust debug alignment precondition aborts so the CPU actually faults on 0xDEAD.
     unsafe { core::ptr::read_volatile(0xDEADusize as *const u8) }
+}
+
+static UI_FIXTURE_STATUS_HWND: AtomicIsize = AtomicIsize::new(0);
+static UI_FIXTURE_CLICKS: AtomicU32 = AtomicU32::new(0);
+const UI_FIXTURE_BTN_ID: usize = 101;
+const UI_FIXTURE_EDIT_ID: usize = 102;
+const UI_FIXTURE_CHECK_ID: usize = 103;
+const UI_FIXTURE_STATUS_ID: usize = 104;
+const UI_FIXTURE_TIMER_ID: usize = 1;
+
+unsafe extern "system" fn ui_fixture_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let ctrl_id = wparam & 0xFFFF;
+            if ctrl_id == UI_FIXTURE_BTN_ID {
+                let count = UI_FIXTURE_CLICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                let status_hwnd = UI_FIXTURE_STATUS_HWND.load(Ordering::Relaxed) as HWND;
+                if !status_hwnd.is_null() {
+                    let txt = to_wide_null(&format!("clicked:{count}"));
+                    // SAFETY: status_hwnd is a live child STATIC control created on this thread; txt is NUL-terminated.
+                    unsafe {
+                        let _ = SetWindowTextW(status_hwnd, txt.as_ptr());
+                    }
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER => {
+            if wparam == UI_FIXTURE_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, UI_FIXTURE_TIMER_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = KillTimer(hwnd, UI_FIXTURE_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn ui_empty_fixture_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: Standard Win32 BeginPaint/EndPaint pair inside WM_PAINT.
+            unsafe {
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let mut cr = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut cr);
+                    let mid = (cr.left + cr.right) / 2;
+                    let left_rc = RECT {
+                        left: cr.left,
+                        top: cr.top,
+                        right: mid,
+                        bottom: cr.bottom,
+                    };
+                    let right_rc = RECT {
+                        left: mid,
+                        top: cr.top,
+                        right: cr.right,
+                        bottom: cr.bottom,
+                    };
+                    let br_left = CreateSolidBrush(0x0050_2010);
+                    let br_right = CreateSolidBrush(0x00D0_B030);
+                    if !br_left.is_null() {
+                        let _ = FillRect(hdc, &left_rc, br_left);
+                        let _ = DeleteObject(br_left as HGDIOBJ);
+                    }
+                    if !br_right.is_null() {
+                        let _ = FillRect(hdc, &right_rc, br_right);
+                        let _ = DeleteObject(br_right as HGDIOBJ);
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == UI_FIXTURE_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, UI_FIXTURE_TIMER_ID);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = KillTimer(hwnd, UI_FIXTURE_TIMER_ID);
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn run_ui_fixture(with_controls: bool) -> ExitCode {
+    let class_str = if with_controls {
+        "AgyProbeUiFixtureClass"
+    } else {
+        "AgyProbeEmptyGpuFixtureClass"
+    };
+    let title_str = if with_controls {
+        "AgyProbeUiFixture"
+    } else {
+        "AgyProbeEmptyGpuFixture"
+    };
+    let class_w = to_wide_null(class_str);
+    let title_w = to_wide_null(title_str);
+
+    // SAFETY: Registers a lightweight process-local window class and creates an offscreen
+    // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW window shown with SW_SHOWNOACTIVATE (zero focus theft).
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let wc = WNDCLASSEXW {
+            lpfn_wnd_proc: Some(if with_controls {
+                ui_fixture_wnd_proc
+            } else {
+                ui_empty_fixture_wnd_proc
+            }),
+            h_instance: hinst,
+            hbr_background: (COLOR_WINDOW + 1) as HBRUSH,
+            lpsz_class_name: class_w.as_ptr(),
+            ..WNDCLASSEXW::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            eprintln!("RegisterClassExW failed: {}", GetLastError());
+            return ExitCode::from(5);
+        }
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            -16000,
+            -16000,
+            420,
+            260,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            eprintln!("CreateWindowExW failed: {}", GetLastError());
+            return ExitCode::from(6);
+        }
+
+        if with_controls {
+            let btn_cls = to_wide_null("BUTTON");
+            let edit_cls = to_wide_null("EDIT");
+            let static_cls = to_wide_null("STATIC");
+
+            let apply_txt = to_wide_null("ApplyBtn");
+            let _ = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                apply_txt.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                16,
+                16,
+                120,
+                32,
+                hwnd,
+                UI_FIXTURE_BTN_ID as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+
+            // Preceding STATIC label supplies UIA CurrentName ("SearchBox") for the adjacent EDIT control.
+            let search_lbl = to_wide_null("SearchBox");
+            let _ = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                search_lbl.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                56,
+                90,
+                24,
+                hwnd,
+                105 as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+
+            let empty_txt = to_wide_null("");
+            let _ = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                empty_txt.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+                112,
+                56,
+                220,
+                26,
+                hwnd,
+                UI_FIXTURE_EDIT_ID as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+
+            let check_txt = to_wide_null("EnableOpt");
+            let _ = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                check_txt.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                16,
+                96,
+                160,
+                28,
+                hwnd,
+                UI_FIXTURE_CHECK_ID as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+
+            let status_txt = to_wide_null("clicked:0");
+            let status_hwnd = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                status_txt.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                140,
+                240,
+                28,
+                hwnd,
+                UI_FIXTURE_STATUS_ID as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+            UI_FIXTURE_STATUS_HWND.store(status_hwnd as isize, Ordering::Relaxed);
+            UI_FIXTURE_CLICKS.store(0, Ordering::Relaxed);
+        }
+
+        // Show without activating so foreground focus never moves.
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(hwnd);
+        // Safety self-exit timer after 25 seconds so tests never orphan GUI processes.
+        let _ = SetTimer(hwnd, UI_FIXTURE_TIMER_ID, 25_000, ptr::null());
+
+        println!("READY hwnd=0x{:x} pid={}", hwnd as usize, std::process::id());
+        let _ = std::io::stdout().flush();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_self_test(mode: &str) -> ExitCode {
@@ -141,6 +504,8 @@ fn run_self_test(mode: &str) -> ExitCode {
                 _ => ExitCode::from(4),
             }
         }
+        "ui_fixture" => run_ui_fixture(true),
+        "ui_empty_fixture" => run_ui_fixture(false),
         other => {
             eprintln!("unknown self-test mode: {other}");
             ExitCode::from(2)
@@ -270,6 +635,114 @@ fn main() -> ExitCode {
                 check_agy_vision,
             };
             match window::inspect_window(&opts) {
+                Ok(report) => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("serialization error: {e}");
+                        ExitCode::from(1)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::UiTree {
+            hwnd,
+            pid,
+            title,
+            class,
+            root_ref,
+            include_hidden,
+            max_depth,
+            max_nodes,
+            skeleton,
+            raw_view,
+            interactive_only,
+            role,
+            name,
+            exact_name,
+            fallback_capture_png,
+            auto_vision_fallback,
+            check_agy_vision,
+        } => {
+            let opts = UiTreeOptions {
+                hwnd,
+                pid,
+                title_contains: title,
+                class_contains: class,
+                root_ref,
+                include_hidden,
+                max_depth,
+                max_nodes,
+                skeleton,
+                raw_view,
+                interactive_only,
+                role,
+                name_contains: name,
+                exact_name,
+                fallback_capture_png,
+                auto_vision_fallback,
+                check_agy_vision,
+            };
+            match uia::inspect_ui_tree(&opts) {
+                Ok(report) => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => {
+                        println!("{json}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("serialization error: {e}");
+                        ExitCode::from(1)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::UiAct {
+            action,
+            element_ref,
+            hwnd,
+            pid,
+            title,
+            class,
+            include_hidden,
+            name,
+            automation_id,
+            role,
+            exact_name,
+            index,
+            raw_view,
+            value,
+            vk_code,
+            allow_restricted_target,
+        } => {
+            let opts = UiActOptions {
+                action,
+                element_ref,
+                hwnd,
+                pid,
+                title_contains: title,
+                class_contains: class,
+                include_hidden,
+                name,
+                automation_id,
+                role,
+                exact_name,
+                index,
+                raw_view,
+                value,
+                vk_code,
+                allow_restricted_target,
+            };
+            match uia::act_on_ui_element(&opts) {
                 Ok(report) => match serde_json::to_string_pretty(&report) {
                     Ok(json) => {
                         println!("{json}");

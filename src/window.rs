@@ -92,7 +92,7 @@ struct EnumState {
     results: Vec<(HWND, WindowInfo)>,
 }
 
-fn parse_hwnd_str(s: &str) -> Result<HWND> {
+pub(crate) fn parse_hwnd_str(s: &str) -> Result<HWND> {
     let trimmed = s.trim();
     let val = if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -109,7 +109,7 @@ fn parse_hwnd_str(s: &str) -> Result<HWND> {
     Ok(val as HWND)
 }
 
-fn read_window_info(hwnd: HWND) -> WindowInfo {
+pub(crate) fn read_window_info(hwnd: HWND) -> WindowInfo {
     let mut pid: DWORD = 0;
     // SAFETY: Standard user32 read-only queries on an HWND.
     let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -239,7 +239,7 @@ impl Drop for SelectedObjGuard {
     }
 }
 
-fn capture_window_offscreen(hwnd: HWND, info: &WindowInfo, out_path: &Path) -> Result<CaptureInfo> {
+pub(crate) fn capture_window_offscreen(hwnd: HWND, info: &WindowInfo, out_path: &Path) -> Result<CaptureInfo> {
     let w_i32 = info.rect[2];
     let h_i32 = info.rect[3];
     if w_i32 <= 0 || h_i32 <= 0 {
@@ -397,7 +397,7 @@ fn find_agy_vision_exe() -> Option<PathBuf> {
     None
 }
 
-fn run_agy_vision_l10n(png_path: &Path) -> Value {
+pub(crate) fn run_agy_vision_l10n(png_path: &Path) -> Value {
     const AGY_VISION_TIMEOUT_MS: u64 = 30_000;
     let Some(exe) = find_agy_vision_exe() else {
         return serde_json::json!({
@@ -491,6 +491,39 @@ fn run_agy_vision_l10n(png_path: &Path) -> Value {
     }
 }
 
+/// Resolves matching top-level HWNDs using explicit `hwnd`, `pid`, `title_contains`, or `class_contains`.
+pub(crate) fn find_matching_windows(
+    hwnd: Option<&str>,
+    pid: Option<u32>,
+    title_contains: Option<&str>,
+    class_contains: Option<&str>,
+    include_hidden: Option<bool>,
+) -> Result<Vec<(HWND, WindowInfo)>> {
+    if let Some(hwnd_str) = hwnd {
+        let h = parse_hwnd_str(hwnd_str)?;
+        // SAFETY: IsWindow safely validates whether an arbitrary HWND value is a live window.
+        if unsafe { IsWindow(h) } == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![(h, read_window_info(h))])
+        }
+    } else {
+        let inc_hidden = include_hidden.unwrap_or(pid.is_some());
+        let mut state = EnumState {
+            pid,
+            title_lower: title_contains.map(|s| s.to_ascii_lowercase()),
+            class_lower: class_contains.map(|s| s.to_ascii_lowercase()),
+            include_hidden: inc_hidden,
+            results: Vec::new(),
+        };
+        // SAFETY: Passing pointer to stack-resident EnumState during synchronous EnumWindows traversal.
+        unsafe {
+            let _ = EnumWindows(enum_windows_proc, (&mut state as *mut EnumState) as LPARAM);
+        }
+        Ok(state.results)
+    }
+}
+
 /// Enumerates matching Win32 windows without stealing focus, optionally captures an offscreen PNG
 /// via `PrintWindow`, posts isolated window messages, and optionally runs `agy-vision check-l10n`.
 pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
@@ -509,29 +542,13 @@ pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
         ));
     }
 
-    let matched: Vec<(HWND, WindowInfo)> = if let Some(ref hwnd_str) = opts.hwnd {
-        let hwnd = parse_hwnd_str(hwnd_str)?;
-        // SAFETY: IsWindow safely validates whether an arbitrary HWND value is a live window.
-        if unsafe { IsWindow(hwnd) } == 0 {
-            Vec::new()
-        } else {
-            vec![(hwnd, read_window_info(hwnd))]
-        }
-    } else {
-        let include_hidden = opts.include_hidden.unwrap_or(opts.pid.is_some());
-        let mut state = EnumState {
-            pid: opts.pid,
-            title_lower: opts.title_contains.as_ref().map(|s| s.to_ascii_lowercase()),
-            class_lower: opts.class_contains.as_ref().map(|s| s.to_ascii_lowercase()),
-            include_hidden,
-            results: Vec::new(),
-        };
-        // SAFETY: Passing pointer to stack-resident EnumState during synchronous EnumWindows traversal.
-        unsafe {
-            let _ = EnumWindows(enum_windows_proc, (&mut state as *mut EnumState) as LPARAM);
-        }
-        state.results
-    };
+    let matched = find_matching_windows(
+        opts.hwnd.as_deref(),
+        opts.pid,
+        opts.title_contains.as_deref(),
+        opts.class_contains.as_deref(),
+        opts.include_hidden,
+    )?;
 
     let target = matched
         .iter()
