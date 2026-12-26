@@ -35,6 +35,7 @@ fn probe_run_clean_exit_priority_telemetry_and_passing_expectations() {
             module_loaded: vec!["kernel32.dll".into(), "ntdll".into()],
             window_not_blank: false,
             max_peak_mb: Some(512),
+            ..RunExpectations::default()
         }),
         ..RunOptionsEx::default()
     })
@@ -278,6 +279,7 @@ fn probe_run_failing_assertions_sets_verdict_assertion_failed() {
             module_loaded: vec!["definitely_missing_proxy_xyz.dll".into()],
             window_not_blank: false,
             max_peak_mb: Some(0),
+            ..RunExpectations::default()
         }),
         ..RunOptionsEx::default()
     })

@@ -17,7 +17,7 @@ use crate::pe::{
     read_u16_le, read_u32_le,
 };
 use crate::win32_ffi::*;
-use crate::window::{self, CaptureInfo};
+use crate::window::{self, CaptureInfo, WindowInspectOptionsEx};
 use crate::{ProbeError, Result};
 
 const HEAD_CAP: usize = 4 * 1024;
@@ -552,12 +552,20 @@ pub struct RunExpectations {
     #[serde(default)]
     pub window_not_blank: bool,
     #[serde(default)]
+    pub no_letterbox: bool,
+    #[serde(default)]
+    pub no_pillarbox: bool,
+    #[serde(default)]
+    pub not_frozen: bool,
+    #[serde(default)]
+    pub max_golden_diff_ratio: Option<f64>,
+    #[serde(default)]
     pub max_peak_mb: Option<u64>,
 }
 
 /// Extended options for `run_probe_ex`, adding priority control, automated headless window
 /// smoke driving (wait-for-window, focusless key injection, offscreen PNG capture, graceful `WM_CLOSE`),
-/// and declarative post-run assertions.
+/// visual assertions (`client_only`, golden diff, motion check), and declarative post-run expectations.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunOptionsEx {
     pub exe: PathBuf,
@@ -584,6 +592,16 @@ pub struct RunOptionsEx {
     #[serde(default)]
     pub capture_png: Option<PathBuf>,
     #[serde(default)]
+    pub client_only: bool,
+    #[serde(default)]
+    pub compare_with_png: Option<PathBuf>,
+    #[serde(default)]
+    pub diff_png: Option<PathBuf>,
+    #[serde(default)]
+    pub diff_tolerance: Option<u8>,
+    #[serde(default)]
+    pub motion_check_ms: Option<u64>,
+    #[serde(default)]
     pub close_after_smoke: bool,
     #[serde(default = "default_graceful_close_ms")]
     pub graceful_close_ms: u64,
@@ -606,6 +624,11 @@ impl Default for RunOptionsEx {
             capture_delay_ms: default_capture_delay_ms(),
             smoke_keys: Vec::new(),
             capture_png: None,
+            client_only: false,
+            compare_with_png: None,
+            diff_png: None,
+            diff_tolerance: None,
+            motion_check_ms: None,
             close_after_smoke: false,
             graceful_close_ms: default_graceful_close_ms(),
             expect: None,
@@ -1866,6 +1889,88 @@ fn evaluate_expectations(
         }
     }
 
+    if expect.no_letterbox {
+        checks_run += 1;
+        match smoke_capture.and_then(|c| c.metrics.as_ref()) {
+            Some(m) if !m.letterbox.has_letterbox => {}
+            Some(m) => {
+                failures.push(format!(
+                    "no_letterbox failed: detected letterbox bars top={}px bottom={}px",
+                    m.letterbox.top_px, m.letterbox.bottom_px
+                ));
+            }
+            None => {
+                failures.push(
+                    "no_letterbox failed: no target window metrics were captured during smoke run"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if expect.no_pillarbox {
+        checks_run += 1;
+        match smoke_capture.and_then(|c| c.metrics.as_ref()) {
+            Some(m) if !m.letterbox.has_pillarbox => {}
+            Some(m) => {
+                failures.push(format!(
+                    "no_pillarbox failed: detected pillarbox bars left={}px right={}px",
+                    m.letterbox.left_px, m.letterbox.right_px
+                ));
+            }
+            None => {
+                failures.push(
+                    "no_pillarbox failed: no target window metrics were captured during smoke run"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if expect.not_frozen {
+        checks_run += 1;
+        match smoke_capture.and_then(|c| c.motion.as_ref()) {
+            Some(motion) if !motion.is_frozen => {}
+            Some(motion) => {
+                failures.push(format!(
+                    "not_frozen failed: window frame remained frozen (changed_pixel_ratio={}, mean_abs_delta={})",
+                    motion.changed_pixel_ratio, motion.mean_abs_delta
+                ));
+            }
+            None => {
+                failures.push(
+                    "not_frozen failed: no motion capture was recorded during smoke run"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(max_ratio) = expect.max_golden_diff_ratio {
+        checks_run += 1;
+        match smoke_capture.and_then(|c| c.golden_diff.as_ref()) {
+            Some(gd) if !gd.dimension_mismatch && gd.changed_pixel_ratio <= max_ratio => {}
+            Some(gd) if gd.dimension_mismatch => {
+                failures.push(format!(
+                    "max_golden_diff_ratio failed: dimension mismatch actual {:?} vs golden {:?}",
+                    gd.actual_size, gd.golden_size
+                ));
+            }
+            Some(gd) => {
+                failures.push(format!(
+                    "max_golden_diff_ratio failed: changed_pixel_ratio {} exceeded max {}",
+                    gd.changed_pixel_ratio, max_ratio
+                ));
+            }
+            None => {
+                failures.push(
+                    "max_golden_diff_ratio failed: no golden_diff was recorded (set compare_with_png)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     if let Some(max_mb) = expect.max_peak_mb {
         checks_run += 1;
         let limit_bytes = max_mb.saturating_mul(1024 * 1024);
@@ -2167,6 +2272,14 @@ pub fn run_probe_ex(opts: &RunOptionsEx) -> Result<RunReport> {
             opts.exe.display()
         )));
     }
+    if let Some(ref golden) = opts.compare_with_png {
+        if !golden.is_file() {
+            return Err(ProbeError::NotFound(format!(
+                "compare_with_png file does not exist: {}",
+                golden.display()
+            )));
+        }
+    }
     let cloned = opts.clone();
     thread::spawn(move || run_probe_on_dedicated_thread(&cloned))
         .join()
@@ -2349,7 +2462,15 @@ fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
     let mut job_handle_opt = Some(job_handle);
 
     let want_window_capture = opts.capture_png.is_some()
-        || opts.expect.as_ref().is_some_and(|e| e.window_not_blank);
+        || opts.compare_with_png.is_some()
+        || opts.motion_check_ms.is_some()
+        || opts.expect.as_ref().is_some_and(|e| {
+            e.window_not_blank
+                || e.no_letterbox
+                || e.no_pillarbox
+                || e.not_frozen
+                || e.max_golden_diff_ratio.is_some()
+        });
     let smoke_active = opts.wait_for_window_ms.is_some()
         || want_window_capture
         || !opts.smoke_keys.is_empty()
@@ -2469,22 +2590,26 @@ fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
                 };
                 if want_window_capture && unsafe { IsWindow(active_hwnd) } != 0 {
                     let fresh_info = window::read_window_info(active_hwnd);
-                    if let Some(ref png_path) = opts.capture_png {
-                        if let Ok(cap) =
-                            window::capture_window_offscreen(active_hwnd, &fresh_info, png_path)
-                        {
-                            smoke_capture = Some(cap);
-                        }
-                    } else {
-                        let tmp_png = std::env::temp_dir()
-                            .join(format!("agy-probe-smoke-{main_pid}.png"));
-                        if let Ok(mut cap) =
-                            window::capture_window_offscreen(active_hwnd, &fresh_info, &tmp_png)
-                        {
-                            cap.png_path.clear();
-                            smoke_capture = Some(cap);
-                        }
-                        let _ = std::fs::remove_file(&tmp_png);
+                    let effective_motion_ms = opts.motion_check_ms.or_else(|| {
+                        opts.expect
+                            .as_ref()
+                            .and_then(|e| e.not_frozen.then_some(100))
+                    });
+                    let win_opts = WindowInspectOptionsEx {
+                        client_only: opts.client_only,
+                        compare_with_png: opts.compare_with_png.clone(),
+                        diff_png: opts.diff_png.clone(),
+                        diff_tolerance: opts.diff_tolerance,
+                        motion_check_ms: effective_motion_ms,
+                        ..WindowInspectOptionsEx::default()
+                    };
+                    if let Ok(cap) = window::capture_window_offscreen_ex(
+                        active_hwnd,
+                        &fresh_info,
+                        opts.capture_png.as_deref(),
+                        &win_opts,
+                    ) {
+                        smoke_capture = Some(cap);
                     }
                 }
                 if opts.close_after_smoke && unsafe { IsWindow(active_hwnd) } != 0 {

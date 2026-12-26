@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use clap::{Parser, Subcommand};
 
-use agy_probe::debugger::{self, RunOptions};
+use agy_probe::debugger::{self, RunExpectations, RunOptionsEx};
 use agy_probe::mcp;
-use agy_probe::pe::{self, BinaryInspectOptions};
-use agy_probe::uia::{self, UiActOptions, UiTreeOptions};
+use agy_probe::pe::{self, BinaryInspectOptionsEx, DirAuditOptions};
+use agy_probe::uia::{self, UiActOptions, UiActOptionsEx, UiBatchOptions, UiTreeOptions, UiTreeOptionsEx};
 use agy_probe::win32_ffi::*;
-use agy_probe::window::{self, WindowInspectOptions};
+use agy_probe::window::{self, WindowInspectOptions, WindowInspectOptionsEx};
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +39,19 @@ enum Commands {
         compare_with: Option<PathBuf>,
         #[arg(long)]
         strings: bool,
+        #[arg(long = "scan-pattern")]
+        scan_patterns: Vec<String>,
+    },
+    /// Audit a game or recomp directory for arch mismatches, proxy overrides, LAA & PDB coverage
+    DirAudit {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long, default_value_t = 64)]
+        max_files: usize,
+        #[arg(long = "extra-search-dir")]
+        extra_search_dirs: Vec<PathBuf>,
     },
     /// Run a Windows executable hidden & muted under Win32 Debug API
     Run {
@@ -52,6 +65,52 @@ enum Commands {
         allow_audio: bool,
         #[arg(long)]
         debug_children: bool,
+        #[arg(long)]
+        normal_priority: bool,
+        #[arg(long)]
+        wait_for_window_ms: Option<u64>,
+        #[arg(long, default_value_t = 150)]
+        capture_delay_ms: u64,
+        #[arg(long)]
+        capture_png: Option<PathBuf>,
+        #[arg(long)]
+        client_only: bool,
+        #[arg(long)]
+        compare_with_png: Option<PathBuf>,
+        #[arg(long)]
+        diff_png: Option<PathBuf>,
+        #[arg(long)]
+        diff_tolerance: Option<u8>,
+        #[arg(long)]
+        motion_check_ms: Option<u64>,
+        #[arg(long = "smoke-key")]
+        smoke_keys: Vec<u16>,
+        #[arg(long)]
+        close_after_smoke: bool,
+        #[arg(long, default_value_t = 1_500)]
+        graceful_close_ms: u64,
+        #[arg(long)]
+        expect_exit_code: Option<u32>,
+        #[arg(long)]
+        expect_no_crash: bool,
+        #[arg(long = "expect-stdout")]
+        expect_stdout: Vec<String>,
+        #[arg(long)]
+        expect_stderr_empty: bool,
+        #[arg(long = "expect-module")]
+        expect_module: Vec<String>,
+        #[arg(long)]
+        expect_window_not_blank: bool,
+        #[arg(long)]
+        expect_no_letterbox: bool,
+        #[arg(long)]
+        expect_no_pillarbox: bool,
+        #[arg(long)]
+        expect_not_frozen: bool,
+        #[arg(long)]
+        expect_max_golden_diff_ratio: Option<f64>,
+        #[arg(long)]
+        expect_max_peak_mb: Option<u64>,
         #[arg(long = "env", value_name = "KEY=VAL")]
         env_overrides: Vec<String>,
         #[arg(last = true)]
@@ -71,6 +130,18 @@ enum Commands {
         include_hidden: Option<bool>,
         #[arg(long)]
         capture_png: Option<PathBuf>,
+        #[arg(long)]
+        client_only: bool,
+        #[arg(long)]
+        compare_with_png: Option<PathBuf>,
+        #[arg(long)]
+        diff_png: Option<PathBuf>,
+        #[arg(long)]
+        diff_tolerance: Option<u8>,
+        #[arg(long)]
+        motion_check_ms: Option<u64>,
+        #[arg(long)]
+        wait_for_window_ms: Option<u64>,
         #[arg(long)]
         close: bool,
         #[arg(long)]
@@ -114,6 +185,10 @@ enum Commands {
         auto_vision_fallback: bool,
         #[arg(long)]
         check_agy_vision: bool,
+        #[arg(long)]
+        diff_from_snapshot: Option<u64>,
+        #[arg(long)]
+        diff_only: bool,
     },
     /// Execute a focusless UI Automation or Win32 control action (invoke, set_value, toggle, etc.)
     UiAct {
@@ -149,6 +224,33 @@ enum Commands {
         vk_code: Option<u16>,
         #[arg(long)]
         allow_restricted_target: bool,
+        #[arg(long)]
+        range_value: Option<f64>,
+        #[arg(long)]
+        scroll_horizontal: Option<String>,
+        #[arg(long)]
+        scroll_vertical: Option<String>,
+        #[arg(long)]
+        scroll_percent_x: Option<f64>,
+        #[arg(long)]
+        scroll_percent_y: Option<f64>,
+        #[arg(long)]
+        wait_timeout_ms: Option<u64>,
+        #[arg(long)]
+        expect_name: Option<String>,
+        #[arg(long)]
+        expect_value: Option<String>,
+        #[arg(long)]
+        expect_toggle_state: Option<String>,
+        #[arg(long)]
+        expect_enabled: Option<bool>,
+    },
+    /// Execute a multi-step focusless UI Automation batch from JSON
+    UiBatch {
+        #[arg(long, conflicts_with = "file")]
+        json: Option<String>,
+        #[arg(long, conflicts_with = "json")]
+        file: Option<PathBuf>,
     },
     /// Run the MCP stdio server (newline & Content-Length framing)
     Mcp,
@@ -527,6 +629,25 @@ fn parse_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, String>
     Ok(map)
 }
 
+fn print_json_result<T: serde::Serialize>(res: agy_probe::Result<T>) -> ExitCode {
+    match res {
+        Ok(report) => match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("serialization error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -544,30 +665,31 @@ fn main() -> ExitCode {
             extra_search_dirs,
             compare_with,
             strings,
+            scan_patterns,
         } => {
-            let opts = BinaryInspectOptions {
+            let opts = BinaryInspectOptionsEx {
                 path,
                 resolve_imports: !no_resolve_imports,
                 extra_search_dirs,
                 compare_with,
                 extract_strings: strings,
+                scan_patterns,
             };
-            match pe::inspect_binary(&opts) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("serialization error: {e}");
-                        ExitCode::from(1)
-                    }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
+            print_json_result(pe::inspect_binary_ex(&opts))
+        }
+        Commands::DirAudit {
+            dir,
+            recursive,
+            max_files,
+            extra_search_dirs,
+        } => {
+            let opts = DirAuditOptions {
+                dir,
+                recursive,
+                max_files,
+                extra_search_dirs,
+            };
+            print_json_result(pe::inspect_directory(&opts))
         }
         Commands::Run {
             exe,
@@ -575,6 +697,29 @@ fn main() -> ExitCode {
             timeout_ms,
             allow_audio,
             debug_children,
+            normal_priority,
+            wait_for_window_ms,
+            capture_delay_ms,
+            capture_png,
+            client_only,
+            compare_with_png,
+            diff_png,
+            diff_tolerance,
+            motion_check_ms,
+            smoke_keys,
+            close_after_smoke,
+            graceful_close_ms,
+            expect_exit_code,
+            expect_no_crash,
+            expect_stdout,
+            expect_stderr_empty,
+            expect_module,
+            expect_window_not_blank,
+            expect_no_letterbox,
+            expect_no_pillarbox,
+            expect_not_frozen,
+            expect_max_golden_diff_ratio,
+            expect_max_peak_mb,
             env_overrides,
             args,
         } => {
@@ -585,7 +730,35 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let opts = RunOptions {
+            let has_expect = expect_exit_code.is_some()
+                || expect_no_crash
+                || !expect_stdout.is_empty()
+                || expect_stderr_empty
+                || !expect_module.is_empty()
+                || expect_window_not_blank
+                || expect_no_letterbox
+                || expect_no_pillarbox
+                || expect_not_frozen
+                || expect_max_golden_diff_ratio.is_some()
+                || expect_max_peak_mb.is_some();
+            let expect = if has_expect {
+                Some(RunExpectations {
+                    exit_code: expect_exit_code,
+                    no_crash: expect_no_crash,
+                    stdout_contains: expect_stdout,
+                    stderr_empty: expect_stderr_empty,
+                    module_loaded: expect_module,
+                    window_not_blank: expect_window_not_blank,
+                    no_letterbox: expect_no_letterbox,
+                    no_pillarbox: expect_no_pillarbox,
+                    not_frozen: expect_not_frozen,
+                    max_golden_diff_ratio: expect_max_golden_diff_ratio,
+                    max_peak_mb: expect_max_peak_mb,
+                })
+            } else {
+                None
+            };
+            let opts = RunOptionsEx {
                 exe,
                 args,
                 cwd,
@@ -593,23 +766,21 @@ fn main() -> ExitCode {
                 timeout_ms,
                 allow_audio,
                 debug_children,
+                normal_priority,
+                wait_for_window_ms,
+                capture_delay_ms,
+                smoke_keys,
+                capture_png,
+                client_only,
+                compare_with_png,
+                diff_png,
+                diff_tolerance,
+                motion_check_ms,
+                close_after_smoke,
+                graceful_close_ms,
+                expect,
             };
-            match debugger::run_probe(&opts) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("serialization error: {e}");
-                        ExitCode::from(1)
-                    }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
+            print_json_result(debugger::run_probe_ex(&opts))
         }
         Commands::Window {
             pid,
@@ -618,38 +789,37 @@ fn main() -> ExitCode {
             class,
             include_hidden,
             capture_png,
+            client_only,
+            compare_with_png,
+            diff_png,
+            diff_tolerance,
+            motion_check_ms,
+            wait_for_window_ms,
             close,
             vk_code,
             check_agy_vision,
         } => {
-            let opts = WindowInspectOptions {
-                pid,
-                hwnd,
-                title_contains: title,
-                class_contains: class,
-                include_hidden,
-                capture_png,
-                close,
-                vk_code,
-                post_message: None,
-                check_agy_vision,
-            };
-            match window::inspect_window(&opts) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("serialization error: {e}");
-                        ExitCode::from(1)
-                    }
+            let opts = WindowInspectOptionsEx {
+                base: WindowInspectOptions {
+                    pid,
+                    hwnd,
+                    title_contains: title,
+                    class_contains: class,
+                    include_hidden,
+                    capture_png,
+                    close,
+                    vk_code,
+                    post_message: None,
+                    check_agy_vision,
                 },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
+                client_only,
+                compare_with_png,
+                diff_png,
+                diff_tolerance,
+                motion_check_ms,
+                wait_for_window_ms,
+            };
+            print_json_result(window::inspect_window_ex(&opts))
         }
         Commands::UiTree {
             hwnd,
@@ -669,42 +839,33 @@ fn main() -> ExitCode {
             fallback_capture_png,
             auto_vision_fallback,
             check_agy_vision,
+            diff_from_snapshot,
+            diff_only,
         } => {
-            let opts = UiTreeOptions {
-                hwnd,
-                pid,
-                title_contains: title,
-                class_contains: class,
-                root_ref,
-                include_hidden,
-                max_depth,
-                max_nodes,
-                skeleton,
-                raw_view,
-                interactive_only,
-                role,
-                name_contains: name,
-                exact_name,
-                fallback_capture_png,
-                auto_vision_fallback,
-                check_agy_vision,
-            };
-            match uia::inspect_ui_tree(&opts) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("serialization error: {e}");
-                        ExitCode::from(1)
-                    }
+            let opts = UiTreeOptionsEx {
+                base: UiTreeOptions {
+                    hwnd,
+                    pid,
+                    title_contains: title,
+                    class_contains: class,
+                    root_ref,
+                    include_hidden,
+                    max_depth,
+                    max_nodes,
+                    skeleton,
+                    raw_view,
+                    interactive_only,
+                    role,
+                    name_contains: name,
+                    exact_name,
+                    fallback_capture_png,
+                    auto_vision_fallback,
+                    check_agy_vision,
                 },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
+                diff_from_snapshot,
+                diff_only,
+            };
+            print_json_result(uia::inspect_ui_tree_ex(&opts))
         }
         Commands::UiAct {
             action,
@@ -723,41 +884,72 @@ fn main() -> ExitCode {
             value,
             vk_code,
             allow_restricted_target,
+            range_value,
+            scroll_horizontal,
+            scroll_vertical,
+            scroll_percent_x,
+            scroll_percent_y,
+            wait_timeout_ms,
+            expect_name,
+            expect_value,
+            expect_toggle_state,
+            expect_enabled,
         } => {
-            let opts = UiActOptions {
-                action,
-                element_ref,
-                hwnd,
-                pid,
-                title_contains: title,
-                class_contains: class,
-                include_hidden,
-                name,
-                automation_id,
-                role,
-                exact_name,
-                index,
-                raw_view,
-                value,
-                vk_code,
-                allow_restricted_target,
+            let opts = UiActOptionsEx {
+                base: UiActOptions {
+                    action,
+                    element_ref,
+                    hwnd,
+                    pid,
+                    title_contains: title,
+                    class_contains: class,
+                    include_hidden,
+                    name,
+                    automation_id,
+                    role,
+                    exact_name,
+                    index,
+                    raw_view,
+                    value,
+                    vk_code,
+                    allow_restricted_target,
+                },
+                range_value,
+                scroll_horizontal,
+                scroll_vertical,
+                scroll_percent_x,
+                scroll_percent_y,
+                wait_timeout_ms,
+                expect_name,
+                expect_value,
+                expect_toggle_state,
+                expect_enabled,
             };
-            match uia::act_on_ui_element(&opts) {
-                Ok(report) => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => {
-                        println!("{json}");
-                        ExitCode::SUCCESS
-                    }
+            print_json_result(uia::act_on_ui_element_ex(&opts))
+        }
+        Commands::UiBatch { json, file } => {
+            let raw = match (json, file) {
+                (Some(j), None) => j,
+                (None, Some(path)) => match std::fs::read_to_string(&path) {
+                    Ok(s) => s,
                     Err(e) => {
-                        eprintln!("serialization error: {e}");
-                        ExitCode::from(1)
+                        eprintln!("error reading {}: {e}", path.display());
+                        return ExitCode::from(1);
                     }
                 },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
+                _ => {
+                    eprintln!("error: provide either --json <STRING> or --file <PATH>");
+                    return ExitCode::from(2);
                 }
-            }
+            };
+            let opts: UiBatchOptions = match serde_json::from_str(&raw) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("error parsing UiBatchOptions JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            print_json_result(uia::act_ui_batch(&opts))
         }
     }
 }
