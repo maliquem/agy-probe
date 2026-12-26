@@ -1,15 +1,23 @@
+#[path = "audio_mute.rs"]
+pub mod audio_mute;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use libloading::Library;
 use serde::{Deserialize, Serialize};
 
-use crate::pe::{self, BinaryInspectOptions, PeAnomaly, read_u16_le, read_u32_le};
+use crate::pe::{
+    self, BinaryInspectOptions, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386, PeAnomaly,
+    read_u16_le, read_u32_le,
+};
 use crate::win32_ffi::*;
+use crate::window::{self, CaptureInfo};
 use crate::{ProbeError, Result};
 
 const HEAD_CAP: usize = 4 * 1024;
@@ -18,6 +26,7 @@ const MAX_DEBUG_STRINGS: usize = 40;
 const MAX_STACK_FRAMES: usize = 16;
 const MAX_HANG_THREADS: usize = 4;
 const MAX_LOADED_MODULES_REPORT: usize = 64;
+const MAX_TRIAGE_HINTS: usize = 4;
 
 const STATUS_WX86_BREAKPOINT: u32 = 0x4000_001F;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
@@ -26,13 +35,478 @@ const DBG_PRINTEXCEPTION_WIDE_C: u32 = 0x4001_000A;
 const MS_VC_EXCEPTION: u32 = 0x406D_1388;
 
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
+const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xC000_0096;
+const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
 const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
 const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
 const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
 const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+const CPP_EH_EXCEPTION: u32 = 0xE06D_7363;
+
+/// `NORMAL_PRIORITY_CLASS` — explicitly restores normal scheduling when `normal_priority = true`
+/// even if the parent process itself runs at below-normal priority.
+pub const NORMAL_PRIORITY_CLASS: DWORD = 0x0000_0020;
+
+/// `BELOW_NORMAL_PRIORITY_CLASS` — keeps automated smoke/recomp targets from starving the desktop or agents.
+pub const BELOW_NORMAL_PRIORITY_CLASS: DWORD = 0x0000_4000;
+
+const GR_GDIOBJECTS: DWORD = 0;
+const GR_USEROBJECTS: DWORD = 1;
+const ADDR_MODE_FLAT: u32 = 3;
 
 static PROCESS_LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+static DBGHELP_EXT_LOCK: Mutex<()> = Mutex::new(());
+
+// ============================================================================
+// Local Win32 FFI for Telemetry & Extended DbgHelp (win32_ffi.rs untouched)
+// ============================================================================
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
+#[derive(Clone, Copy, Default)]
+struct FILETIME {
+    dw_low_date_time: DWORD,
+    dw_high_date_time: DWORD,
+}
+
+impl FILETIME {
+    fn to_ms(self) -> u64 {
+        let ticks = (u64::from(self.dw_high_date_time) << 32) | u64::from(self.dw_low_date_time);
+        // FILETIME is in 100-nanosecond intervals: 10_000 ticks = 1 ms.
+        ticks / 10_000
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetProcessTimes(
+        h_process: HANDLE,
+        lp_creation_time: *mut FILETIME,
+        lp_exit_time: *mut FILETIME,
+        lp_kernel_time: *mut FILETIME,
+        lp_user_time: *mut FILETIME,
+    ) -> BOOL;
+    fn GetProcessHandleCount(h_process: HANDLE, pdw_handle_count: *mut DWORD) -> BOOL;
+    fn QueryInformationJobObject(
+        h_job: HANDLE,
+        job_object_information_class: DWORD,
+        lp_job_object_information: *mut c_void,
+        cb_job_object_information_length: DWORD,
+        lp_return_length: *mut DWORD,
+    ) -> BOOL;
+    fn GetPriorityClass(h_process: HANDLE) -> DWORD;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetGuiResources(h_process: HANDLE, ui_flags: DWORD) -> DWORD;
+}
+
+// ============================================================================
+// ABI-Verified DbgHelp64 Structures & Dynamic Loader
+// Cross-verified against llvm-mingw `psdk_inc/_dbg_common.h` and clang sizeof/offsetof.
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ADDRESS64 {
+    offset: u64,
+    segment: WORD,
+    mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KDHELP64 {
+    thread: u64,
+    th_callback_stack: DWORD,
+    th_callback_bstore: DWORD,
+    next_callback: DWORD,
+    frame_pointer: DWORD,
+    ki_call_user_mode: u64,
+    ke_user_callback_dispatcher: u64,
+    system_range_start: u64,
+    ki_user_exception_dispatcher: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    build_version: DWORD,
+    retpoline_stub_function_table_size: DWORD,
+    retpoline_stub_function_table: u64,
+    retpoline_stub_offset: DWORD,
+    retpoline_stub_size: DWORD,
+    reserved0: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct STACKFRAME64 {
+    addr_pc: ADDRESS64,
+    addr_return: ADDRESS64,
+    addr_frame: ADDRESS64,
+    addr_stack: ADDRESS64,
+    addr_bstore: ADDRESS64,
+    func_table_entry: *mut c_void,
+    params: [u64; 4],
+    far: BOOL,
+    virtual_: BOOL,
+    reserved: [u64; 3],
+    kd_help: KDHELP64,
+}
+
+impl Default for STACKFRAME64 {
+    fn default() -> Self {
+        // SAFETY: STACKFRAME64 is a POD #[repr(C)] struct where all-zero bits are valid.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IMAGEHLP_LINEW64 {
+    size_of_struct: DWORD,
+    key: *mut c_void,
+    line_number: DWORD,
+    file_name: *mut u16,
+    address: u64,
+}
+
+impl Default for IMAGEHLP_LINEW64 {
+    fn default() -> Self {
+        Self {
+            size_of_struct: std::mem::size_of::<Self>() as DWORD,
+            key: ptr::null_mut(),
+            line_number: 0,
+            file_name: ptr::null_mut(),
+            address: 0,
+        }
+    }
+}
+
+type SymSetOptionsFn = unsafe extern "system" fn(DWORD) -> DWORD;
+type SymInitializeWFn = unsafe extern "system" fn(HANDLE, *const u16, BOOL) -> BOOL;
+type SymCleanupFn = unsafe extern "system" fn(HANDLE) -> BOOL;
+type SymLoadModuleExWFn = unsafe extern "system" fn(
+    HANDLE,
+    HANDLE,
+    *const u16,
+    *const u16,
+    u64,
+    DWORD,
+    *mut c_void,
+    DWORD,
+) -> u64;
+type SymFromAddrWFn = unsafe extern "system" fn(HANDLE, u64, *mut u64, *mut SYMBOL_INFOW) -> BOOL;
+type SymGetLineFromAddrW64Fn =
+    unsafe extern "system" fn(HANDLE, u64, *mut DWORD, *mut IMAGEHLP_LINEW64) -> BOOL;
+type SymFunctionTableAccess64Fn = unsafe extern "system" fn(HANDLE, u64) -> *mut c_void;
+type SymGetModuleBase64Fn = unsafe extern "system" fn(HANDLE, u64) -> u64;
+type StackWalk64Fn = unsafe extern "system" fn(
+    DWORD,                              // MachineType
+    HANDLE,                             // hProcess
+    HANDLE,                             // hThread
+    *mut STACKFRAME64,                  // StackFrame
+    *mut c_void,                        // ContextRecord
+    *const c_void,                      // ReadMemoryRoutine (NULL -> ReadProcessMemory)
+    Option<SymFunctionTableAccess64Fn>, // FunctionTableAccessRoutine
+    Option<SymGetModuleBase64Fn>,       // GetModuleBaseRoutine
+    *const c_void,                      // TranslateAddress
+) -> BOOL;
+
+/// Extended dynamic `dbghelp.dll` session supporting `StackWalk64`, `SymFunctionTableAccess64`,
+/// `SymGetModuleBase64`, `SymFromAddrW`, and `SymGetLineFromAddrW64`.
+/// Holds `DBGHELP_EXT_LOCK` for its entire lifetime because `dbghelp.dll` is single-threaded.
+struct DbgHelpExtSession {
+    _lib: Library,
+    h_process: HANDLE,
+    sym_load_module: Option<SymLoadModuleExWFn>,
+    sym_from_addr: Option<SymFromAddrWFn>,
+    sym_get_line: Option<SymGetLineFromAddrW64Fn>,
+    stack_walk64: Option<StackWalk64Fn>,
+    sym_func_table_access64: Option<SymFunctionTableAccess64Fn>,
+    sym_get_module_base64: Option<SymGetModuleBase64Fn>,
+    sym_cleanup: Option<SymCleanupFn>,
+    initialized: bool,
+    // Dropped AFTER `Drop::drop` runs `SymCleanup`, preserving dbghelp single-threaded exclusivity.
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl DbgHelpExtSession {
+    fn try_new(h_process: HANDLE, search_path: Option<&str>) -> Option<Self> {
+        let lock = DBGHELP_EXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Loading standard system dbghelp.dll while holding DBGHELP_EXT_LOCK.
+        let lib = unsafe { Library::new("dbghelp.dll").ok()? };
+        // SAFETY: Resolving documented Win32 dbghelp.dll exports with exact extern "system" ABIs.
+        unsafe {
+            let sym_set_options: Option<SymSetOptionsFn> = lib
+                .get::<SymSetOptionsFn>(b"SymSetOptions\0")
+                .ok()
+                .map(|s| *s);
+            let sym_init: SymInitializeWFn =
+                *lib.get::<SymInitializeWFn>(b"SymInitializeW\0").ok()?;
+            let sym_cleanup: Option<SymCleanupFn> =
+                lib.get::<SymCleanupFn>(b"SymCleanup\0").ok().map(|s| *s);
+            let sym_load_module: Option<SymLoadModuleExWFn> = lib
+                .get::<SymLoadModuleExWFn>(b"SymLoadModuleExW\0")
+                .ok()
+                .map(|s| *s);
+            let sym_from_addr: Option<SymFromAddrWFn> = lib
+                .get::<SymFromAddrWFn>(b"SymFromAddrW\0")
+                .ok()
+                .map(|s| *s);
+            let sym_get_line: Option<SymGetLineFromAddrW64Fn> = lib
+                .get::<SymGetLineFromAddrW64Fn>(b"SymGetLineFromAddrW64\0")
+                .ok()
+                .map(|s| *s);
+            let stack_walk64: Option<StackWalk64Fn> =
+                lib.get::<StackWalk64Fn>(b"StackWalk64\0").ok().map(|s| *s);
+            let sym_func_table_access64: Option<SymFunctionTableAccess64Fn> = lib
+                .get::<SymFunctionTableAccess64Fn>(b"SymFunctionTableAccess64\0")
+                .ok()
+                .map(|s| *s);
+            let sym_get_module_base64: Option<SymGetModuleBase64Fn> = lib
+                .get::<SymGetModuleBase64Fn>(b"SymGetModuleBase64\0")
+                .ok()
+                .map(|s| *s);
+
+            if let Some(set_opts) = sym_set_options {
+                let _ = set_opts(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+            }
+            let search_wide = search_path
+                .filter(|s| !s.is_empty())
+                .map(to_wide_null);
+            let search_ptr = search_wide
+                .as_ref()
+                .map_or(ptr::null(), |v| v.as_ptr());
+            if sym_init(h_process, search_ptr, FALSE) == 0 {
+                return None;
+            }
+            Some(Self {
+                _lib: lib,
+                h_process,
+                sym_load_module,
+                sym_from_addr,
+                sym_get_line,
+                stack_walk64,
+                sym_func_table_access64,
+                sym_get_module_base64,
+                sym_cleanup,
+                initialized: true,
+                _lock: lock,
+            })
+        }
+    }
+
+    fn load_module(&self, image_path: &str, base: u64, size: u32) {
+        let Some(load_fn) = self.sym_load_module else {
+            return;
+        };
+        let wide = to_wide_null(image_path);
+        // SAFETY: h_process is initialized with SymInitializeW and wide is NUL-terminated.
+        unsafe {
+            let _ = load_fn(
+                self.h_process,
+                ptr::null_mut(),
+                wide.as_ptr(),
+                ptr::null(),
+                base,
+                size,
+                ptr::null_mut(),
+                0,
+            );
+        }
+    }
+
+    fn symbol_from_addr(&self, addr: u64) -> Option<(String, u64)> {
+        let from_addr = self.sym_from_addr?;
+        let mut info = SYMBOL_INFOW {
+            // Offset of `name` field (84) + 1 WCHAR (2) + alignment = 88 bytes per Win32 SYMBOL_INFOW spec.
+            size_of_struct: 88,
+            type_index: 0,
+            reserved: [0; 2],
+            index: 0,
+            size: 0,
+            mod_base: 0,
+            flags: 0,
+            value: 0,
+            address: 0,
+            register: 0,
+            scope: 0,
+            tag: 0,
+            name_len: 0,
+            max_name_len: MAX_SYM_NAME as DWORD,
+            name: [0u16; MAX_SYM_NAME],
+        };
+        let mut disp: u64 = 0;
+        // SAFETY: info is properly initialized with SizeOfStruct=88 and MaxNameLen=MAX_SYM_NAME.
+        let ok = unsafe { from_addr(self.h_process, addr, &mut disp, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let len = (info.name_len as usize).min(MAX_SYM_NAME);
+        let name = if len > 0 {
+            from_wide(&info.name[..len])
+        } else {
+            from_wide(&info.name)
+        };
+        if name.is_empty() {
+            None
+        } else {
+            Some((name, disp))
+        }
+    }
+
+    fn line_from_addr(&self, addr: u64) -> Option<(String, u32)> {
+        let get_line = self.sym_get_line?;
+        let mut line = IMAGEHLP_LINEW64::default();
+        let mut disp: DWORD = 0;
+        // SAFETY: line.size_of_struct is initialized to sizeof(IMAGEHLP_LINEW64) = 40.
+        let ok = unsafe { get_line(self.h_process, addr, &mut disp, &mut line) };
+        if ok == 0 || line.file_name.is_null() {
+            return None;
+        }
+        // SAFETY: SymGetLineFromAddrW64 populates file_name with a valid NUL-terminated UTF-16 string
+        // backed by dbghelp's internal buffer (valid while DBGHELP_EXT_LOCK is held).
+        let mut len = 0usize;
+        while len < 1024 {
+            let ch = unsafe { *line.file_name.add(len) };
+            if ch == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(line.file_name, len) };
+        let path = String::from_utf16_lossy(slice);
+        if path.is_empty() {
+            None
+        } else {
+            Some((path, line.line_number))
+        }
+    }
+
+    fn walk_stack(
+        &self,
+        h_thread: HANDLE,
+        captured: &CapturedContext,
+        modules: &[LoadedModule],
+    ) -> Vec<StackFrame> {
+        let Some(walk_fn) = self.stack_walk64 else {
+            return Vec::new();
+        };
+
+        let mut frame = STACKFRAME64::default();
+        let mut x64_ctx;
+        let mut wow_ctx;
+        let (machine, ctx_ptr): (DWORD, *mut c_void) = match captured {
+            CapturedContext::X64(ctx) => {
+                x64_ctx = *ctx;
+                frame.addr_pc = ADDRESS64 {
+                    offset: x64_ctx.rip,
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                frame.addr_frame = ADDRESS64 {
+                    offset: x64_ctx.rbp,
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                frame.addr_stack = ADDRESS64 {
+                    offset: x64_ctx.rsp,
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                (
+                    u32::from(IMAGE_FILE_MACHINE_AMD64),
+                    (&mut x64_ctx as *mut CONTEXT) as *mut c_void,
+                )
+            }
+            CapturedContext::Wow64(ctx) => {
+                wow_ctx = *ctx;
+                frame.addr_pc = ADDRESS64 {
+                    offset: u64::from(wow_ctx.eip),
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                frame.addr_frame = ADDRESS64 {
+                    offset: u64::from(wow_ctx.ebp),
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                frame.addr_stack = ADDRESS64 {
+                    offset: u64::from(wow_ctx.esp),
+                    segment: 0,
+                    mode: ADDR_MODE_FLAT,
+                };
+                (
+                    u32::from(IMAGE_FILE_MACHINE_I386),
+                    (&mut wow_ctx as *mut WOW64_CONTEXT) as *mut c_void,
+                )
+            }
+        };
+
+        let mut frames = Vec::new();
+        let mut prev_pc_sp: Option<(u64, u64)> = None;
+
+        for idx in 0..MAX_STACK_FRAMES {
+            // SAFETY: Valid machine type, initialized dbghelp h_process, live suspended/stopped h_thread,
+            // properly aligned CONTEXT / WOW64_CONTEXT clone, and ABI-exact STACKFRAME64.
+            let ok = unsafe {
+                walk_fn(
+                    machine,
+                    self.h_process,
+                    h_thread,
+                    &mut frame,
+                    ctx_ptr,
+                    ptr::null(),
+                    self.sym_func_table_access64,
+                    self.sym_get_module_base64,
+                    ptr::null(),
+                )
+            };
+            if ok == 0 {
+                break;
+            }
+            let pc = frame.addr_pc.offset;
+            let sp = frame.addr_stack.offset;
+            if pc == 0 {
+                break;
+            }
+            if prev_pc_sp == Some((pc, sp)) {
+                break;
+            }
+            prev_pc_sp = Some((pc, sp));
+
+            // For return addresses (caller frames idx > 0), querying `pc - 1` maps to the exact call-site line.
+            let line_lookup_addr = if idx > 0 { pc.saturating_sub(1) } else { pc };
+            frames.push(make_frame_with_line_addr(pc, line_lookup_addr, modules, Some(self)));
+        }
+
+        frames
+    }
+}
+
+impl Drop for DbgHelpExtSession {
+    fn drop(&mut self) {
+        if self.initialized {
+            if let Some(cleanup) = self.sym_cleanup {
+                // SAFETY: Paired 1:1 with successful SymInitializeW for h_process.
+                unsafe {
+                    let _ = cleanup(self.h_process);
+                }
+            }
+            self.initialized = false;
+        }
+    }
+}
+
+// ============================================================================
+// Public Options & Report Types (100% Backwards-Compatible)
+// ============================================================================
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunOptions {
@@ -55,6 +529,141 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_capture_delay_ms() -> u64 {
+    150
+}
+
+fn default_graceful_close_ms() -> u64 {
+    1_500
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RunExpectations {
+    #[serde(default)]
+    pub exit_code: Option<u32>,
+    #[serde(default)]
+    pub no_crash: bool,
+    #[serde(default)]
+    pub stdout_contains: Vec<String>,
+    #[serde(default)]
+    pub stderr_empty: bool,
+    #[serde(default)]
+    pub module_loaded: Vec<String>,
+    #[serde(default)]
+    pub window_not_blank: bool,
+    #[serde(default)]
+    pub max_peak_mb: Option<u64>,
+}
+
+/// Extended options for `run_probe_ex`, adding priority control, automated headless window
+/// smoke driving (wait-for-window, focusless key injection, offscreen PNG capture, graceful `WM_CLOSE`),
+/// and declarative post-run assertions.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunOptionsEx {
+    pub exe: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub allow_audio: bool,
+    #[serde(default)]
+    pub debug_children: bool,
+    #[serde(default)]
+    pub normal_priority: bool,
+    #[serde(default)]
+    pub wait_for_window_ms: Option<u64>,
+    #[serde(default = "default_capture_delay_ms")]
+    pub capture_delay_ms: u64,
+    #[serde(default)]
+    pub smoke_keys: Vec<u16>,
+    #[serde(default)]
+    pub capture_png: Option<PathBuf>,
+    #[serde(default)]
+    pub close_after_smoke: bool,
+    #[serde(default = "default_graceful_close_ms")]
+    pub graceful_close_ms: u64,
+    #[serde(default)]
+    pub expect: Option<RunExpectations>,
+}
+
+impl Default for RunOptionsEx {
+    fn default() -> Self {
+        Self {
+            exe: PathBuf::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: default_timeout_ms(),
+            allow_audio: false,
+            debug_children: false,
+            normal_priority: false,
+            wait_for_window_ms: None,
+            capture_delay_ms: default_capture_delay_ms(),
+            smoke_keys: Vec::new(),
+            capture_png: None,
+            close_after_smoke: false,
+            graceful_close_ms: default_graceful_close_ms(),
+            expect: None,
+        }
+    }
+}
+
+impl From<&RunOptions> for RunOptionsEx {
+    fn from(o: &RunOptions) -> Self {
+        Self {
+            exe: o.exe.clone(),
+            args: o.args.clone(),
+            cwd: o.cwd.clone(),
+            env: o.env.clone(),
+            timeout_ms: o.timeout_ms,
+            allow_audio: o.allow_audio,
+            debug_children: o.debug_children,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssertionReport {
+    pub passed: bool,
+    pub checks_run: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunTriage {
+    pub verdict: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_modules_loaded: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ProcessTelemetry {
+    pub cpu_user_ms: u64,
+    pub cpu_kernel_ms: u64,
+    pub peak_memory_bytes: u64,
+    pub handle_count: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub peak_thread_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_appeared_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_window_hwnd: Option<String>,
+    pub audio_sessions_muted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_class: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
     pub exe: String,
@@ -72,6 +681,14 @@ pub struct RunReport {
     pub hang_threads: Vec<HangThreadSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_first_chance: Option<FirstChanceSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub first_chance_counts: BTreeMap<String, u32>,
+    pub triage: RunTriage,
+    pub telemetry: ProcessTelemetry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke_capture: Option<CaptureInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertions: Option<AssertionReport>,
     pub stdout: CapturedStream,
     pub stderr: CapturedStream,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -114,6 +731,12 @@ pub struct CrashReport {
     pub fault_module: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_violation: Option<AccessViolationInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_bytes_around_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault_ip_byte_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpp_exception_type: Option<String>,
     pub registers: BTreeMap<String, String>,
     pub stack_frames: Vec<StackFrame>,
 }
@@ -125,6 +748,10 @@ pub struct StackFrame {
     pub module_offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +763,10 @@ pub struct HangThreadSnapshot {
     pub module_offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +807,12 @@ impl LoadedModule {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum CapturedContext {
+    X64(CONTEXT),
+    Wow64(WOW64_CONTEXT),
+}
+
 struct ErrorModeGuard(UINT);
 
 impl ErrorModeGuard {
@@ -199,25 +836,25 @@ impl Drop for ErrorModeGuard {
 
 fn exception_name(code: u32) -> &'static str {
     match code {
-        0xC000_0005 => "EXCEPTION_ACCESS_VIOLATION",
-        0xC000_001D => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        EXCEPTION_ACCESS_VIOLATION => "EXCEPTION_ACCESS_VIOLATION",
+        EXCEPTION_ILLEGAL_INSTRUCTION => "EXCEPTION_ILLEGAL_INSTRUCTION",
         0xC000_0025 => "EXCEPTION_NONCONTINUABLE_EXCEPTION",
         0xC000_0026 => "EXCEPTION_INVALID_DISPOSITION",
-        0xC000_007B => "STATUS_INVALID_IMAGE_FORMAT",
+        STATUS_INVALID_IMAGE_FORMAT => "STATUS_INVALID_IMAGE_FORMAT",
         0xC000_008C => "EXCEPTION_ARRAY_BOUNDS_EXCEEDED",
         0xC000_008D => "EXCEPTION_FLT_DENORMAL_OPERAND",
         0xC000_008E => "EXCEPTION_FLT_DIVIDE_BY_ZERO",
-        0xC000_0094 => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        EXCEPTION_INT_DIVIDE_BY_ZERO => "EXCEPTION_INT_DIVIDE_BY_ZERO",
         0xC000_0095 => "EXCEPTION_INT_OVERFLOW",
-        0xC000_0096 => "EXCEPTION_PRIV_INSTRUCTION",
-        0xC000_00FD => "EXCEPTION_STACK_OVERFLOW",
-        0xC000_0135 => "STATUS_DLL_NOT_FOUND",
-        0xC000_0139 => "STATUS_ENTRYPOINT_NOT_FOUND",
-        0xC000_0374 => "STATUS_HEAP_CORRUPTION",
-        0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN",
-        0x8000_0003 => "EXCEPTION_BREAKPOINT",
+        EXCEPTION_PRIV_INSTRUCTION => "EXCEPTION_PRIV_INSTRUCTION",
+        EXCEPTION_STACK_OVERFLOW => "EXCEPTION_STACK_OVERFLOW",
+        STATUS_DLL_NOT_FOUND => "STATUS_DLL_NOT_FOUND",
+        STATUS_ENTRYPOINT_NOT_FOUND => "STATUS_ENTRYPOINT_NOT_FOUND",
+        STATUS_HEAP_CORRUPTION => "STATUS_HEAP_CORRUPTION",
+        STATUS_STACK_BUFFER_OVERRUN => "STATUS_STACK_BUFFER_OVERRUN",
+        EXCEPTION_BREAKPOINT => "EXCEPTION_BREAKPOINT",
         0x8000_0004 => "EXCEPTION_SINGLE_STEP",
-        0xE06D_7363 => "CPP_EH_EXCEPTION",
+        CPP_EH_EXCEPTION => "CPP_EH_EXCEPTION",
         _ => "UNKNOWN_EXCEPTION",
     }
 }
@@ -268,7 +905,7 @@ fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
-fn build_command_line(exe: &PathBuf, args: &[String]) -> Vec<u16> {
+fn build_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
     let mut cmd = quote_win32_arg(&exe.to_string_lossy());
     for arg in args {
         cmd.push(' ');
@@ -285,10 +922,14 @@ fn build_environment_block(allow_audio: bool, overrides: &BTreeMap<String, Strin
         map.insert(ks.to_ascii_uppercase(), (ks, vs));
     }
     if !allow_audio {
-        map.insert(
-            "SDL_AUDIODRIVER".to_string(),
-            ("SDL_AUDIODRIVER".to_string(), "dummy".to_string()),
-        );
+        for (k, v) in [
+            ("SDL_AUDIODRIVER", "dummy"),
+            ("SDL_AUDIO_DRIVER", "dummy"),
+            ("ALSOFT_DRIVERS", "null"),
+            ("PULSE_SERVER", "none"),
+        ] {
+            map.insert(k.to_string(), (k.to_string(), v.to_string()));
+        }
     }
     for (k, v) in overrides {
         map.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
@@ -457,6 +1098,167 @@ fn read_remote_bytes(h_process: HANDLE, addr: u64, len: usize) -> Option<Vec<u8>
     Some(buf)
 }
 
+/// Captures up to 32 bytes around `fault_ip` (16 bytes before, 16 bytes at/after),
+/// respecting page boundaries so unmapped adjacent guard pages never prevent reading the faulting instruction.
+fn capture_code_bytes_around_ip(h_process: HANDLE, fault_ip: u64) -> (Option<String>, Option<usize>) {
+    if fault_ip == 0 {
+        return (None, None);
+    }
+
+    let before = if fault_ip >= 16 {
+        if let Some(b) = read_remote_bytes(h_process, fault_ip - 16, 16) {
+            b
+        } else {
+            let page_start = fault_ip & !0xFFF;
+            let avail = (fault_ip - page_start).min(16) as usize;
+            if avail > 0 {
+                read_remote_bytes(h_process, fault_ip - avail as u64, avail).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let at_and_after = if let Some(b) = read_remote_bytes(h_process, fault_ip, 16) {
+        b
+    } else {
+        let page_rem = (0x1000 - (fault_ip & 0xFFF)).min(16) as usize;
+        if page_rem > 0 {
+            read_remote_bytes(h_process, fault_ip, page_rem).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+
+    if before.is_empty() && at_and_after.is_empty() {
+        return (None, None);
+    }
+
+    let offset = before.len();
+    let mut all = Vec::with_capacity(before.len() + at_and_after.len());
+    all.extend_from_slice(&before);
+    all.extend_from_slice(&at_and_after);
+
+    let hex = all
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (Some(hex), Some(offset))
+}
+
+/// Decodes an MSVC RTTI `TypeDescriptor::name` (e.g. `.?AVruntime_error@std@@` -> `std::runtime_error`).
+/// Falls back to returning the original printable string for non-standard/primitive type names.
+fn demangle_msvc_rtti_name(raw: &str) -> String {
+    let trimmed = raw.trim_matches('\0').trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(".?AV")
+        .or_else(|| trimmed.strip_prefix(".?AU"))
+        .or_else(|| trimmed.strip_prefix(".?AW"))
+    {
+        if let Some(body) = rest.strip_suffix("@@") {
+            let parts: Vec<&str> = body.split('@').filter(|s| !s.is_empty()).collect();
+            if !parts.is_empty() {
+                return parts.into_iter().rev().collect::<Vec<_>>().join("::");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Safely walks MSVC C++ EH metadata (`0xE06D7363`):
+/// `_s_ThrowInfo` -> `_s_CatchableTypeArray` -> `_s_CatchableType` -> `TypeDescriptor::name`.
+/// Handles both x64 RVA-based (`exception_information[3]` image base) and x86 direct pointers.
+fn decode_msvc_cpp_exception_with<F>(
+    rec: &EXCEPTION_RECORD,
+    is_wow64: bool,
+    read_mem: F,
+) -> Option<String>
+where
+    F: Fn(u64, usize) -> Option<Vec<u8>>,
+{
+    if rec.exception_code != CPP_EH_EXCEPTION || rec.number_parameters < 3 {
+        return None;
+    }
+    let throw_info_addr = rec.exception_information[2] as u64;
+    if throw_info_addr == 0 {
+        return None;
+    }
+
+    let image_base = if !is_wow64 && rec.number_parameters >= 4 {
+        rec.exception_information[3] as u64
+    } else {
+        0
+    };
+    let use_rva = !is_wow64 && image_base != 0;
+
+    let resolve_ptr = |val: u32| -> Option<u64> {
+        if val == 0 {
+            return None;
+        }
+        if use_rva {
+            image_base.checked_add(u64::from(val))
+        } else {
+            Some(u64::from(val))
+        }
+    };
+
+    // _s_ThrowInfo (16 bytes): { attributes(0), pmfnUnwind(4), pForwardCompat(8), pCatchableTypeArray(12) }
+    let ti_bytes = read_mem(throw_info_addr, 16)?;
+    let cta_val = read_u32_le(&ti_bytes, 12)?;
+    let cta_addr = resolve_ptr(cta_val)?;
+
+    // _s_CatchableTypeArray: { nCatchableTypes(0), arrayOfCatchableTypes[0](4) }
+    let cta_bytes = read_mem(cta_addr, 8)?;
+    let n_types = read_u32_le(&cta_bytes, 0)? as i32;
+    if n_types <= 0 || n_types > 128 {
+        return None;
+    }
+    let first_ct_val = read_u32_le(&cta_bytes, 4)?;
+    let ct_addr = resolve_ptr(first_ct_val)?;
+
+    // _s_CatchableType: { properties(0), pType(4), ... }
+    let ct_bytes = read_mem(ct_addr, 8)?;
+    let td_val = read_u32_le(&ct_bytes, 4)?;
+    let td_addr = resolve_ptr(td_val)?;
+
+    // TypeDescriptor: { pVFTable (ptr), spare (ptr), char name[] }
+    let name_offset: u64 = if is_wow64 { 8 } else { 16 };
+    let name_addr = td_addr.checked_add(name_offset)?;
+    let name_bytes = read_mem(name_addr, 256).or_else(|| {
+        let page_rem = (0x1000 - (name_addr & 0xFFF)).min(256) as usize;
+        if page_rem > 0 {
+            read_mem(name_addr, page_rem)
+        } else {
+            None
+        }
+    })?;
+    let nul_pos = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let raw_name = std::str::from_utf8(&name_bytes[..nul_pos]).ok()?;
+    if !raw_name.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return None;
+    }
+    let clean = demangle_msvc_rtti_name(raw_name);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn decode_msvc_cpp_exception(
+    h_process: HANDLE,
+    rec: &EXCEPTION_RECORD,
+    is_wow64: bool,
+) -> Option<String> {
+    decode_msvc_cpp_exception_with(rec, is_wow64, |addr, len| read_remote_bytes(h_process, addr, len))
+}
+
 fn path_from_file_handle(h_file: HANDLE) -> Option<String> {
     if h_file.is_null() || h_file == INVALID_HANDLE_VALUE {
         return None;
@@ -600,10 +1402,10 @@ fn is_exec_addr(modules: &[LoadedModule], addr: u64) -> bool {
     modules.iter().any(|m| m.contains_exec(addr))
 }
 
-fn capture_thread_regs(
+fn capture_thread_context(
     h_thread: HANDLE,
     is_wow64: bool,
-) -> Option<(u64, u64, u64, BTreeMap<String, String>)> {
+) -> Option<(u64, u64, u64, BTreeMap<String, String>, CapturedContext)> {
     let mut regs = BTreeMap::new();
     if is_wow64 {
         let mut ctx = WOW64_CONTEXT::default();
@@ -621,7 +1423,13 @@ fn capture_thread_regs(
         regs.insert("esi".into(), format!("0x{:08x}", ctx.esi));
         regs.insert("edi".into(), format!("0x{:08x}", ctx.edi));
         regs.insert("eflags".into(), format!("0x{:08x}", ctx.eflags));
-        Some((u64::from(ctx.eip), u64::from(ctx.esp), u64::from(ctx.ebp), regs))
+        Some((
+            u64::from(ctx.eip),
+            u64::from(ctx.esp),
+            u64::from(ctx.ebp),
+            regs,
+            CapturedContext::Wow64(ctx),
+        ))
     } else {
         let mut ctx = CONTEXT::default();
         ctx.context_flags = CONTEXT_FULL;
@@ -648,11 +1456,11 @@ fn capture_thread_regs(
         regs.insert("r14".into(), format!("0x{:016x}", ctx.r14));
         regs.insert("r15".into(), format!("0x{:016x}", ctx.r15));
         regs.insert("eflags".into(), format!("0x{:08x}", ctx.eflags));
-        Some((ctx.rip, ctx.rsp, ctx.rbp, regs))
+        Some((ctx.rip, ctx.rsp, ctx.rbp, regs, CapturedContext::X64(ctx)))
     }
 }
 
-fn format_symbol(dbghelp: Option<&DbgHelpSession>, addr: u64) -> Option<String> {
+fn format_symbol(dbghelp: Option<&DbgHelpExtSession>, addr: u64) -> Option<String> {
     dbghelp?.symbol_from_addr(addr).map(|(name, disp)| {
         if disp == 0 {
             name
@@ -662,20 +1470,66 @@ fn format_symbol(dbghelp: Option<&DbgHelpSession>, addr: u64) -> Option<String> 
     })
 }
 
-fn make_frame(
+fn resolve_line(dbghelp: Option<&DbgHelpExtSession>, addr: u64, fallback_addr: u64) -> (Option<String>, Option<u32>) {
+    let Some(dh) = dbghelp else {
+        return (None, None);
+    };
+    if let Some((f, l)) = dh.line_from_addr(addr) {
+        return (Some(f), Some(l));
+    }
+    if fallback_addr != addr {
+        if let Some((f, l)) = dh.line_from_addr(fallback_addr) {
+            return (Some(f), Some(l));
+        }
+    }
+    (None, None)
+}
+
+fn make_frame_with_line_addr(
     addr: u64,
+    line_addr: u64,
     modules: &[LoadedModule],
-    dbghelp: Option<&DbgHelpSession>,
+    dbghelp: Option<&DbgHelpExtSession>,
 ) -> StackFrame {
+    let (source_file, source_line) = resolve_line(dbghelp, line_addr, addr);
     StackFrame {
         ip: format!("0x{addr:016x}"),
         module_offset: find_module(modules, addr).map(|m| m.format_offset(addr)),
         symbol: format_symbol(dbghelp, addr),
+        source_file,
+        source_line,
     }
 }
 
-fn init_dbghelp(h_process: HANDLE, modules: &[LoadedModule]) -> Option<DbgHelpSession> {
-    let session = DbgHelpSession::try_new(h_process)?;
+fn make_frame(
+    addr: u64,
+    modules: &[LoadedModule],
+    dbghelp: Option<&DbgHelpExtSession>,
+) -> StackFrame {
+    make_frame_with_line_addr(addr, addr, modules, dbghelp)
+}
+
+fn init_dbghelp(h_process: HANDLE, modules: &[LoadedModule]) -> Option<DbgHelpExtSession> {
+    // Include parent directories of non-system loaded modules so PDBs next to the target EXE/DLLs resolve automatically.
+    let mut dirs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for m in modules {
+        if m.path.is_empty() || is_windows_system_path(&m.path) {
+            continue;
+        }
+        if let Some(parent) = Path::new(&m.path).parent() {
+            let p_str = parent.to_string_lossy().into_owned();
+            if !p_str.is_empty() && seen.insert(p_str.to_ascii_lowercase()) {
+                dirs.push(p_str);
+            }
+        }
+    }
+    let search_path = if dirs.is_empty() {
+        None
+    } else {
+        Some(dirs.join(";"))
+    };
+    let session = DbgHelpExtSession::try_new(h_process, search_path.as_deref())?;
     for m in modules {
         if !m.path.is_empty() {
             session.load_module(&m.path, m.base, m.size);
@@ -686,24 +1540,43 @@ fn init_dbghelp(h_process: HANDLE, modules: &[LoadedModule]) -> Option<DbgHelpSe
 
 fn build_backtrace(
     h_process: HANDLE,
+    h_thread: HANDLE,
     ip: u64,
     sp: u64,
     bp: u64,
     is_wow64: bool,
+    captured: &CapturedContext,
     modules: &[LoadedModule],
-    dbghelp: Option<&DbgHelpSession>,
+    dbghelp: Option<&DbgHelpExtSession>,
 ) -> Vec<StackFrame> {
-    let mut frames = Vec::new();
-    let mut seen_ips = HashSet::new();
+    // 1. Primary unwinder: real DbgHelp StackWalk64 (x64 & WOW64 x86).
+    let mut frames = if let Some(dh) = dbghelp {
+        dh.walk_stack(h_thread, captured, modules)
+    } else {
+        Vec::new()
+    };
 
-    if ip != 0 {
-        frames.push(make_frame(ip, modules, dbghelp));
-        seen_ips.insert(ip);
+    if frames.len() >= 2 {
+        return frames;
+    }
+
+    // 2. Fallback: only used when StackWalk64 is unavailable or yields <2 frames.
+    let mut seen_ips: HashSet<u64> = HashSet::new();
+    for f in &frames {
+        if let Some(hex) = f.ip.strip_prefix("0x") {
+            if let Ok(v) = u64::from_str_radix(hex, 16) {
+                seen_ips.insert(v);
+            }
+        }
+    }
+
+    if ip != 0 && seen_ips.insert(ip) {
+        frames.insert(0, make_frame(ip, modules, dbghelp));
     }
 
     let word_size = if is_wow64 { 4usize } else { 8usize };
 
-    // 1. Frame-pointer chain walk
+    // Frame-pointer chain walk
     let mut cur_bp = bp;
     for _ in 0..MAX_STACK_FRAMES {
         if frames.len() >= MAX_STACK_FRAMES || cur_bp == 0 || cur_bp < sp {
@@ -731,7 +1604,12 @@ fn build_backtrace(
             )
         };
         if ret_addr != 0 && is_exec_addr(modules, ret_addr) && seen_ips.insert(ret_addr) {
-            frames.push(make_frame(ret_addr, modules, dbghelp));
+            frames.push(make_frame_with_line_addr(
+                ret_addr,
+                ret_addr.saturating_sub(1),
+                modules,
+                dbghelp,
+            ));
         }
         if next_bp <= cur_bp || next_bp.saturating_sub(cur_bp) > 0x10_0000 {
             break;
@@ -739,7 +1617,7 @@ fn build_backtrace(
         cur_bp = next_bp;
     }
 
-    // 2. Stack scan fallback for frame-pointer-omitted x64/x86 frames
+    // Stack scan fallback for frame-pointer-omitted x64/x86 frames
     if frames.len() < MAX_STACK_FRAMES && sp != 0 {
         let mut cursor = sp;
         let scan_end = sp.saturating_add(4096);
@@ -760,7 +1638,12 @@ fn build_backtrace(
                     ])
                 };
                 if cand != 0 && is_exec_addr(modules, cand) && seen_ips.insert(cand) {
-                    frames.push(make_frame(cand, modules, dbghelp));
+                    frames.push(make_frame_with_line_addr(
+                        cand,
+                        cand.saturating_sub(1),
+                        modules,
+                        dbghelp,
+                    ));
                 }
             }
             if chunk.len() < chunk_len {
@@ -771,6 +1654,410 @@ fn build_backtrace(
     }
 
     frames
+}
+
+fn sample_process_telemetry(
+    proc_handle: HANDLE,
+    job_handle: Option<HANDLE>,
+    telemetry: &mut ProcessTelemetry,
+) {
+    let mut create_ft = FILETIME::default();
+    let mut exit_ft = FILETIME::default();
+    let mut kernel_ft = FILETIME::default();
+    let mut user_ft = FILETIME::default();
+    // SAFETY: proc_handle is a valid process handle; FILETIME structs are POD.
+    if unsafe {
+        GetProcessTimes(
+            proc_handle,
+            &mut create_ft,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        )
+    } != 0
+    {
+        telemetry.cpu_kernel_ms = telemetry.cpu_kernel_ms.max(kernel_ft.to_ms());
+        telemetry.cpu_user_ms = telemetry.cpu_user_ms.max(user_ft.to_ms());
+    }
+
+    let mut handles: DWORD = 0;
+    // SAFETY: proc_handle is a valid process handle.
+    if unsafe { GetProcessHandleCount(proc_handle, &mut handles) } != 0 {
+        telemetry.handle_count = telemetry.handle_count.max(handles);
+    }
+
+    // SAFETY: GetGuiResources safely returns 0 if process has no GUI objects or has exited.
+    let gdi = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    let user = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+    telemetry.gdi_objects = telemetry.gdi_objects.max(gdi);
+    telemetry.user_objects = telemetry.user_objects.max(user);
+
+    // SAFETY: GetPriorityClass returns 0 on failure or the Win32 priority class mask.
+    let prio = unsafe { GetPriorityClass(proc_handle) };
+    if prio != 0 {
+        telemetry.priority_class = Some(prio);
+    }
+
+    if let Some(h_job) = job_handle {
+        let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut ret_len: DWORD = 0;
+        // SAFETY: h_job is a valid Job Object handle; ext matches JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                h_job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &mut ext as *mut _ as *mut c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+                &mut ret_len,
+            )
+        };
+        if ok != 0 {
+            let peak = (ext.peak_job_memory_used.max(ext.peak_process_memory_used)) as u64;
+            telemetry.peak_memory_bytes = telemetry.peak_memory_bytes.max(peak);
+        }
+    }
+}
+
+fn find_primary_pid_window(pid: u32) -> Option<(HWND, window::WindowInfo)> {
+    let matched = window::find_matching_windows(None, Some(pid), None, None, Some(true)).ok()?;
+    matched
+        .iter()
+        .find(|(_, info)| info.visible && info.rect[2] > 0 && info.rect[3] > 0)
+        .or_else(|| {
+            matched
+                .iter()
+                .find(|(_, info)| info.rect[2] > 0 && info.rect[3] > 0)
+        })
+        .cloned()
+}
+
+fn is_windows_system_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let norm = path.replace('/', "\\").to_ascii_lowercase();
+    let sys_root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let prefix = if sys_root.ends_with('\\') {
+        sys_root
+    } else {
+        format!("{sys_root}\\")
+    };
+    norm.starts_with(&prefix) || norm.starts_with(r"c:\windows\")
+}
+
+fn collect_local_modules(modules: &[LoadedModule], main_exe: &Path) -> Vec<String> {
+    let main_exe_norm = main_exe
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let main_exe_name = main_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for m in modules {
+        if m.path.is_empty() || is_windows_system_path(&m.path) {
+            continue;
+        }
+        let path_norm = m.path.replace('/', "\\").to_ascii_lowercase();
+        let name_lower = m.name.to_ascii_lowercase();
+        if path_norm == main_exe_norm
+            || (name_lower == main_exe_name && name_lower.ends_with(".exe"))
+        {
+            continue;
+        }
+        if seen.insert(name_lower) {
+            out.push(m.name.clone());
+        }
+    }
+    out
+}
+
+fn evaluate_expectations(
+    expect: &RunExpectations,
+    status: &str,
+    exit_code: Option<u32>,
+    crash_report: Option<&CrashReport>,
+    stdout: &CapturedStream,
+    stderr: &CapturedStream,
+    loaded_modules: &[LoadedModule],
+    smoke_capture: Option<&CaptureInfo>,
+    telemetry: &ProcessTelemetry,
+) -> AssertionReport {
+    let mut checks_run = 0usize;
+    let mut failures = Vec::new();
+
+    if let Some(expected_code) = expect.exit_code {
+        checks_run += 1;
+        if status != "exited" || exit_code != Some(expected_code) {
+            failures.push(format!(
+                "exit_code mismatch: expected {expected_code}, got {exit_code:?} (status={status})"
+            ));
+        }
+    }
+
+    if expect.no_crash {
+        checks_run += 1;
+        if status == "crashed" || crash_report.is_some() {
+            let desc = crash_report
+                .map(|c| format!("{} ({})", c.exception_name, c.exception_code))
+                .unwrap_or_else(|| "crashed".to_string());
+            failures.push(format!("expected no crash, but process crashed: {desc}"));
+        }
+    }
+
+    for needle in &expect.stdout_contains {
+        checks_run += 1;
+        if !stdout.text.contains(needle.as_str()) {
+            failures.push(format!("stdout missing expected substring '{needle}'"));
+        }
+    }
+
+    if expect.stderr_empty {
+        checks_run += 1;
+        if !stderr.text.trim().is_empty() {
+            failures.push(format!(
+                "expected empty stderr, got {} bytes",
+                stderr.total_bytes
+            ));
+        }
+    }
+
+    for expected_mod in &expect.module_loaded {
+        checks_run += 1;
+        let target_lower = expected_mod.to_ascii_lowercase();
+        let target_with_dll = if target_lower.ends_with(".dll") {
+            target_lower.clone()
+        } else {
+            format!("{target_lower}.dll")
+        };
+        let found = loaded_modules.iter().any(|m| {
+            let n = m.name.to_ascii_lowercase();
+            n == target_lower || n == target_with_dll
+        });
+        if !found {
+            failures.push(format!(
+                "expected module '{expected_mod}' was not loaded by target process"
+            ));
+        }
+    }
+
+    if expect.window_not_blank {
+        checks_run += 1;
+        match smoke_capture {
+            Some(cap) if !cap.blank_or_solid && cap.width > 0 && cap.height > 0 => {}
+            Some(cap) => {
+                failures.push(format!(
+                    "window_not_blank failed: captured {}x{} frame was blank/solid (mean_luma={}, std_luma={})",
+                    cap.width, cap.height, cap.mean_luma, cap.std_luma
+                ));
+            }
+            None => {
+                failures.push(
+                    "window_not_blank failed: no target window was captured during smoke run"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(max_mb) = expect.max_peak_mb {
+        checks_run += 1;
+        let limit_bytes = max_mb.saturating_mul(1024 * 1024);
+        if telemetry.peak_memory_bytes > limit_bytes {
+            let actual_mb = telemetry.peak_memory_bytes as f64 / (1024.0 * 1024.0);
+            failures.push(format!(
+                "peak memory {actual_mb:.2} MB exceeded max_peak_mb {max_mb} MB"
+            ));
+        }
+    }
+
+    AssertionReport {
+        passed: failures.is_empty(),
+        checks_run,
+        failures,
+    }
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn build_run_triage(
+    status: &str,
+    exit_code: Option<u32>,
+    crash_report: Option<&CrashReport>,
+    hang_threads: &[HangThreadSnapshot],
+    first_chance_counts: &BTreeMap<String, u32>,
+    preflight_anomalies: &[PeAnomaly],
+    local_modules_loaded: Vec<String>,
+    assertions: Option<&AssertionReport>,
+    telemetry: &ProcessTelemetry,
+) -> RunTriage {
+    let mut hints: Vec<String> = Vec::new();
+    let code_u32 = crash_report
+        .and_then(|c| parse_hex_u64(&c.exception_code).map(|v| v as u32))
+        .or(exit_code);
+
+    let (verdict, category) = if matches!(
+        code_u32,
+        Some(STATUS_DLL_NOT_FOUND | STATUS_INVALID_IMAGE_FORMAT | STATUS_ENTRYPOINT_NOT_FOUND)
+    ) && (status == "crashed" || exit_code.unwrap_or(0) != 0)
+    {
+        match code_u32.unwrap() {
+            STATUS_DLL_NOT_FOUND => {
+                hints.push("Missing DLL at load time (0xC0000135); check preflight_anomalies or run probe_binary.".into());
+                ("loader_error", "LOADER_MISSING_DLL")
+            }
+            STATUS_INVALID_IMAGE_FORMAT => {
+                hints.push("Architecture mismatch or corrupt DLL (0xC000007B); ensure x86/x64 DLLs match target arch.".into());
+                ("loader_error", "LOADER_ARCH_MISMATCH")
+            }
+            _ => {
+                hints.push("Missing imported export (0xC0000139); verify proxy DLL export table and forwarders.".into());
+                ("loader_error", "LOADER_MISSING_EXPORT")
+            }
+        }
+    } else if status == "crashed" {
+        let cat = match code_u32 {
+            Some(EXCEPTION_ACCESS_VIOLATION) => {
+                if let Some(av) = crash_report.and_then(|c| c.access_violation.as_ref()) {
+                    let target = parse_hex_u64(&av.target_address).unwrap_or(u64::MAX);
+                    if target < 0x10000 {
+                        if av.operation == "write" {
+                            hints.push(format!(
+                                "Null/near-null pointer write to {} at {}.",
+                                av.target_address,
+                                crash_report
+                                    .and_then(|c| c.fault_module.as_deref())
+                                    .unwrap_or("unknown")
+                            ));
+                            "NULL_DEREF_WRITE"
+                        } else if av.operation == "read" {
+                            hints.push(format!(
+                                "Null/near-null pointer read from {} at {}.",
+                                av.target_address,
+                                crash_report
+                                    .and_then(|c| c.fault_module.as_deref())
+                                    .unwrap_or("unknown")
+                            ));
+                            "NULL_DEREF_READ"
+                        } else {
+                            "ACCESS_VIOLATION"
+                        }
+                    } else {
+                        hints.push(format!(
+                            "Invalid memory {} at {} from {}.",
+                            av.operation,
+                            av.target_address,
+                            crash_report
+                                .and_then(|c| c.fault_module.as_deref())
+                                .unwrap_or("unknown")
+                        ));
+                        "ACCESS_VIOLATION"
+                    }
+                } else {
+                    "ACCESS_VIOLATION"
+                }
+            }
+            Some(EXCEPTION_STACK_OVERFLOW) => {
+                hints.push("Stack overflow (0xC00000FD); check recursive call loop or oversized stack allocation in stack_frames.".into());
+                "STACK_OVERFLOW"
+            }
+            Some(STATUS_HEAP_CORRUPTION) => {
+                hints.push("Windows heap corruption (0xC0000374); check double-free, buffer overrun, or mismatched CRT allocators.".into());
+                "HEAP_CORRUPTION"
+            }
+            Some(STATUS_STACK_BUFFER_OVERRUN) => {
+                hints.push("Security cookie / fastfail (0xC0000409); check stack buffer overwrite or abort()/std::terminate.".into());
+                "STACK_BUFFER_OVERRUN"
+            }
+            Some(EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION) => {
+                hints.push("Illegal/privileged instruction; inspect code_bytes_around_ip for unsupported AVX/SIMD or bad jump target.".into());
+                "ILLEGAL_INSTRUCTION"
+            }
+            Some(CPP_EH_EXCEPTION) => {
+                if let Some(ty) = crash_report.and_then(|c| c.cpp_exception_type.as_deref()) {
+                    hints.push(format!("Unhandled MSVC C++ exception of type '{ty}'."));
+                } else {
+                    hints.push("Unhandled MSVC C++ exception (0xE06D7363); check stack_frames for throw site.".into());
+                }
+                "CPP_UNHANDLED_EXCEPTION"
+            }
+            Some(EXCEPTION_INT_DIVIDE_BY_ZERO) => {
+                hints.push("Integer divide by zero (0xC0000094) at fault_module.".into());
+                "DIVIDE_BY_ZERO"
+            }
+            _ => "CRASH",
+        };
+        if let Some(top) = crash_report.and_then(|c| c.stack_frames.first()) {
+            if let (Some(sf), Some(sl)) = (&top.source_file, top.source_line) {
+                hints.push(format!("Fault source location: {sf}:{sl}."));
+            }
+        }
+        ("crashed", cat)
+    } else if status == "timed_out" {
+        if let Some(main_thr) = hang_threads.iter().find(|t| t.is_main) {
+            let loc = main_thr
+                .symbol
+                .as_deref()
+                .or(main_thr.module_offset.as_deref())
+                .unwrap_or(&main_thr.ip);
+            hints.push(format!("Main thread blocked at {loc} when timeout elapsed."));
+        }
+        if telemetry.window_appeared_ms.is_some() {
+            hints.push("Target created a window and stayed alive; set wait_for_window_ms + close_after_smoke for fast smoke exit.".into());
+        }
+        ("timed_out", "HANG_OR_DEADLOCK")
+    } else if assertions.is_some_and(|a| !a.passed) {
+        if let Some(first_fail) = assertions.and_then(|a| a.failures.first()) {
+            hints.push(format!("Assertion failed: {first_fail}"));
+        }
+        ("assertion_failed", "ASSERTION_FAILED")
+    } else if exit_code.unwrap_or(0) != 0 {
+        hints.push(format!(
+            "Process exited with non-zero code {}; check stdout/stderr/debug_strings.",
+            exit_code.unwrap_or(0)
+        ));
+        ("nonzero_exit", "NONZERO_EXIT")
+    } else {
+        ("ok", "CLEAN")
+    };
+
+    let total_first_chance: u32 = first_chance_counts.values().copied().sum();
+    if total_first_chance >= 50 {
+        hints.push(format!(
+            "Detected {total_first_chance} first-chance exceptions (exception storm can severely degrade frame pacing)."
+        ));
+    }
+
+    if !preflight_anomalies.is_empty() && verdict != "loader_error" {
+        hints.push(format!(
+            "PE preflight flagged {} anomaly(s) (first: {} on {}).",
+            preflight_anomalies.len(),
+            preflight_anomalies[0].code,
+            preflight_anomalies[0].dll_name
+        ));
+    }
+
+    hints.truncate(MAX_TRIAGE_HINTS);
+
+    RunTriage {
+        verdict: verdict.to_string(),
+        category: category.to_string(),
+        local_modules_loaded,
+        hints,
+    }
 }
 
 fn drain_debug_events_briefly(main_pid: u32, max_ms: u64) {
@@ -804,11 +2091,76 @@ fn drain_debug_events_briefly(main_pid: u32, max_ms: u64) {
     }
 }
 
-/// Launches a Windows executable hidden and muted under the Win32 Debug API, capturing
-/// stdout/stderr, `OutputDebugStringA/W`, loaded modules, crash registers/backtrace, or hang RIPs.
-/// Runs the Win32 debug session on a dedicated OS thread so every invocation gets an isolated
-/// Win32 Debug Object (preventing cross-call event leakage in long-lived MCP server sessions).
+fn snapshot_hang_threads(
+    proc_handle: HANDLE,
+    main_pid: u32,
+    main_tid: u32,
+    is_wow64: bool,
+    threads: &BTreeMap<u32, (u32, HANDLE)>,
+    main_mods: &[LoadedModule],
+) -> Vec<HangThreadSnapshot> {
+    let mut hang_threads = Vec::new();
+    let dbghelp = init_dbghelp(proc_handle, main_mods);
+
+    let mut target_tids: Vec<(u32, HANDLE, bool)> = Vec::new();
+    if let Some(&(_, h_main)) = threads.get(&main_tid) {
+        target_tids.push((main_tid, h_main, true));
+    }
+    for (&tid, &(pid, h_thr)) in threads {
+        if target_tids.len() >= MAX_HANG_THREADS {
+            break;
+        }
+        if pid == main_pid && tid != main_tid {
+            target_tids.push((tid, h_thr, false));
+        }
+    }
+
+    for (tid, h_thr, is_main) in target_tids {
+        // SAFETY: h_thr is an active thread handle of the target process.
+        let suspend_res = unsafe { SuspendThread(h_thr) };
+        if suspend_res != u32::MAX {
+            if let Some((ip, _sp, _bp, _regs, _ctx)) = capture_thread_context(h_thr, is_wow64) {
+                let (source_file, source_line) = resolve_line(dbghelp.as_ref(), ip, ip);
+                hang_threads.push(HangThreadSnapshot {
+                    thread_id: tid,
+                    is_main,
+                    ip: format!("0x{ip:016x}"),
+                    module_offset: find_module(main_mods, ip).map(|m| m.format_offset(ip)),
+                    symbol: format_symbol(dbghelp.as_ref(), ip),
+                    source_file,
+                    source_line,
+                });
+            }
+            unsafe {
+                let _ = ResumeThread(h_thr);
+            }
+        }
+    }
+    drop(dbghelp);
+    hang_threads
+}
+
+enum SmokeState {
+    Passive,
+    WaitingForWindow { deadline: Instant },
+    DelayBeforeCapture { hwnd: HWND, ready_at: Instant },
+    SettleAfterKeys { hwnd: HWND, ready_at: Instant },
+    ClosingGracefully { deadline: Instant },
+    Done,
+}
+
+/// Launches a Windows executable hidden, muted, and at below-normal priority under the Win32 Debug API,
+/// capturing stdout/stderr, `OutputDebugStringA/W`, loaded modules, crash registers/StackWalk64 backtrace,
+/// source lines, code bytes around IP, MSVC C++ exception types, runtime telemetry, and deterministic triage.
+/// Runs on a dedicated OS thread so every invocation gets an isolated Win32 Debug Object.
 pub fn run_probe(opts: &RunOptions) -> Result<RunReport> {
+    let ext = RunOptionsEx::from(opts);
+    run_probe_ex(&ext)
+}
+
+/// Extended headless smoke-testing & crash-triage runner supporting window detection, focusless
+/// key injection, offscreen PNG capture, graceful `WM_CLOSE`, priority control, and assertions.
+pub fn run_probe_ex(opts: &RunOptionsEx) -> Result<RunReport> {
     if !opts.exe.is_file() {
         return Err(ProbeError::NotFound(format!(
             "executable does not exist: {}",
@@ -821,7 +2173,7 @@ pub fn run_probe(opts: &RunOptions) -> Result<RunReport> {
         .map_err(|_| ProbeError::InvalidArg("debug worker thread panicked".into()))?
 }
 
-fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
+fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
     let timeout_ms = opts.timeout_ms.clamp(100, 300_000);
 
     // Pre-flight PE/DLL check so disk-level MISSING_DLL / ARCH_MISMATCH anomalies are surfaced immediately.
@@ -873,8 +2225,16 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
     } else {
         DEBUG_ONLY_THIS_PROCESS
     };
-    let creation_flags =
-        debug_flag | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    let priority_flag = if opts.normal_priority {
+        NORMAL_PRIORITY_CLASS
+    } else {
+        BELOW_NORMAL_PRIORITY_CLASS
+    };
+    let creation_flags = debug_flag
+        | priority_flag
+        | CREATE_NO_WINDOW
+        | CREATE_UNICODE_ENVIRONMENT
+        | CREATE_SUSPENDED;
 
     let started = Instant::now();
     // Create inheritable child pipes, launch process, and close parent-side inheritable handles
@@ -950,6 +2310,12 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
     let is_wow64 = is_wow64_process(proc_handle.raw());
     let arch = if is_wow64 { "x86" } else { "x64" }.to_string();
 
+    let mut telemetry = ProcessTelemetry {
+        peak_thread_count: 1,
+        ..ProcessTelemetry::default()
+    };
+    sample_process_telemetry(proc_handle.raw(), Some(job_handle.raw()), &mut telemetry);
+
     // Resume main thread now that job assignment is in place.
     // SAFETY: main_thread_handle is the suspended primary thread of the newly spawned child.
     unsafe {
@@ -972,56 +2338,195 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
     let mut seen_initial_bp: HashSet<u32> = HashSet::new();
     let mut seen_wow64_bp: HashSet<u32> = HashSet::new();
     let mut last_first_chance: Option<FirstChanceSummary> = None;
+    let mut first_chance_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut crash_report: Option<CrashReport> = None;
     let mut hang_threads: Vec<HangThreadSnapshot> = Vec::new();
+    let mut smoke_capture: Option<CaptureInfo> = None;
     let mut exit_code: Option<u32> = None;
     let mut status = "exited".to_string();
 
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut job_handle_opt = Some(job_handle);
 
+    let want_window_capture = opts.capture_png.is_some()
+        || opts.expect.as_ref().is_some_and(|e| e.window_not_blank);
+    let smoke_active = opts.wait_for_window_ms.is_some()
+        || want_window_capture
+        || !opts.smoke_keys.is_empty()
+        || opts.close_after_smoke;
+
+    let mut smoke_state = if smoke_active {
+        let win_wait = opts.wait_for_window_ms.unwrap_or(timeout_ms).min(timeout_ms);
+        SmokeState::WaitingForWindow {
+            deadline: started + Duration::from_millis(win_wait),
+        }
+    } else {
+        SmokeState::Passive
+    };
+
+    let mut last_window_poll: Option<Instant> = None;
+    let mut last_audio_mute = started;
+    let mut last_telemetry_sample = started;
+    let mut window_detected = false;
+
     loop {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+
+        // Periodic telemetry sampling while alive
+        if now.duration_since(last_telemetry_sample) >= Duration::from_millis(250) {
+            last_telemetry_sample = now;
+            sample_process_telemetry(
+                proc_handle.raw(),
+                job_handle_opt.as_ref().map(OwnedHandle::raw),
+                &mut telemetry,
+            );
+        }
+
+        // Periodic WASAPI per-PID silence enforcement every ~500ms while alive
+        if !opts.allow_audio && now.duration_since(last_audio_mute) >= Duration::from_millis(500) {
+            last_audio_mute = now;
+            let pids: Vec<u32> = processes.keys().copied().collect();
+            telemetry.audio_sessions_muted += audio_mute::mute_pids_audio_sessions(&pids);
+        }
+
+        // Passive or active target window detection + non-blocking smoke driver state machine
+        if !window_detected
+            && last_window_poll.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(25))
+        {
+            last_window_poll = Some(now);
+            if let Some((hwnd, info)) = find_primary_pid_window(main_pid) {
+                window_detected = true;
+                telemetry.window_appeared_ms = Some(started.elapsed().as_millis() as u64);
+                telemetry.first_window_hwnd = Some(info.hwnd_hex.clone());
+                sample_process_telemetry(
+                    proc_handle.raw(),
+                    job_handle_opt.as_ref().map(OwnedHandle::raw),
+                    &mut telemetry,
+                );
+                if !opts.allow_audio {
+                    let pids: Vec<u32> = processes.keys().copied().collect();
+                    telemetry.audio_sessions_muted += audio_mute::mute_pids_audio_sessions(&pids);
+                    last_audio_mute = now;
+                }
+                if matches!(smoke_state, SmokeState::WaitingForWindow { .. }) {
+                    let delay = opts.capture_delay_ms.min(10_000);
+                    smoke_state = SmokeState::DelayBeforeCapture {
+                        hwnd,
+                        ready_at: Instant::now() + Duration::from_millis(delay),
+                    };
+                }
+            }
+        }
+
+        // Advance smoke state machine without ever blocking debug event pumping
+        let mut force_graceful_timeout = false;
+        match smoke_state {
+            SmokeState::WaitingForWindow {
+                deadline: win_deadline,
+            } if now >= win_deadline => {
+                smoke_state = SmokeState::Done;
+            }
+            SmokeState::DelayBeforeCapture { hwnd, ready_at } if now >= ready_at => {
+                // Re-resolve if an initial splash window was replaced by the real main window.
+                let active_hwnd = if unsafe { IsWindow(hwnd) } != 0 {
+                    hwnd
+                } else if let Some((new_hwnd, _)) = find_primary_pid_window(main_pid) {
+                    new_hwnd
+                } else {
+                    hwnd
+                };
+                if !opts.smoke_keys.is_empty() && unsafe { IsWindow(active_hwnd) } != 0 {
+                    for &vk in &opts.smoke_keys {
+                        // SAFETY: Isolated PostMessageW to exact target HWND — zero focus theft.
+                        unsafe {
+                            let _ = PostMessageW(active_hwnd, WM_KEYDOWN, usize::from(vk), 0);
+                            let _ = PostMessageW(
+                                active_hwnd,
+                                WM_KEYUP,
+                                usize::from(vk),
+                                0xC000_0001u32 as isize,
+                            );
+                        }
+                    }
+                    smoke_state = SmokeState::SettleAfterKeys {
+                        hwnd: active_hwnd,
+                        ready_at: Instant::now() + Duration::from_millis(40),
+                    };
+                } else {
+                    smoke_state = SmokeState::SettleAfterKeys {
+                        hwnd: active_hwnd,
+                        ready_at: now,
+                    };
+                }
+            }
+            SmokeState::SettleAfterKeys { hwnd, ready_at } if now >= ready_at => {
+                let active_hwnd = if unsafe { IsWindow(hwnd) } != 0 {
+                    hwnd
+                } else if let Some((new_hwnd, _)) = find_primary_pid_window(main_pid) {
+                    new_hwnd
+                } else {
+                    hwnd
+                };
+                if want_window_capture && unsafe { IsWindow(active_hwnd) } != 0 {
+                    let fresh_info = window::read_window_info(active_hwnd);
+                    if let Some(ref png_path) = opts.capture_png {
+                        if let Ok(cap) =
+                            window::capture_window_offscreen(active_hwnd, &fresh_info, png_path)
+                        {
+                            smoke_capture = Some(cap);
+                        }
+                    } else {
+                        let tmp_png = std::env::temp_dir()
+                            .join(format!("agy-probe-smoke-{main_pid}.png"));
+                        if let Ok(mut cap) =
+                            window::capture_window_offscreen(active_hwnd, &fresh_info, &tmp_png)
+                        {
+                            cap.png_path.clear();
+                            smoke_capture = Some(cap);
+                        }
+                        let _ = std::fs::remove_file(&tmp_png);
+                    }
+                }
+                if opts.close_after_smoke && unsafe { IsWindow(active_hwnd) } != 0 {
+                    // SAFETY: Isolated focusless WM_CLOSE posted to target HWND.
+                    unsafe {
+                        let _ = PostMessageW(active_hwnd, WM_CLOSE, 0, 0);
+                    }
+                    let grace = opts.graceful_close_ms.clamp(50, 30_000);
+                    smoke_state = SmokeState::ClosingGracefully {
+                        deadline: Instant::now() + Duration::from_millis(grace),
+                    };
+                } else {
+                    smoke_state = SmokeState::Done;
+                }
+            }
+            SmokeState::ClosingGracefully {
+                deadline: close_deadline,
+            } if now >= close_deadline => {
+                force_graceful_timeout = true;
+            }
+            _ => {}
+        }
+
+        if now >= deadline || force_graceful_timeout {
             status = "timed_out".to_string();
+            sample_process_telemetry(
+                proc_handle.raw(),
+                job_handle_opt.as_ref().map(OwnedHandle::raw),
+                &mut telemetry,
+            );
             let main_mods = modules_by_pid
                 .get(&main_pid)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let dbghelp = init_dbghelp(proc_handle.raw(), main_mods);
-
-            // Snapshot main thread first, then up to MAX_HANG_THREADS - 1 other threads of main_pid.
-            let mut target_tids: Vec<(u32, HANDLE, bool)> = Vec::new();
-            if let Some(&(_, h_main)) = threads.get(&main_tid) {
-                target_tids.push((main_tid, h_main, true));
-            }
-            for (&tid, &(pid, h_thr)) in &threads {
-                if target_tids.len() >= MAX_HANG_THREADS {
-                    break;
-                }
-                if pid == main_pid && tid != main_tid {
-                    target_tids.push((tid, h_thr, false));
-                }
-            }
-
-            for (tid, h_thr, is_main) in target_tids {
-                // SAFETY: h_thr is an active thread handle of the target process.
-                let suspend_res = unsafe { SuspendThread(h_thr) };
-                if suspend_res != u32::MAX {
-                    if let Some((ip, _sp, _bp, _regs)) = capture_thread_regs(h_thr, is_wow64) {
-                        hang_threads.push(HangThreadSnapshot {
-                            thread_id: tid,
-                            is_main,
-                            ip: format!("0x{ip:016x}"),
-                            module_offset: find_module(main_mods, ip).map(|m| m.format_offset(ip)),
-                            symbol: format_symbol(dbghelp.as_ref(), ip),
-                        });
-                    }
-                    unsafe {
-                        let _ = ResumeThread(h_thr);
-                    }
-                }
-            }
-            drop(dbghelp);
+            hang_threads = snapshot_hang_threads(
+                proc_handle.raw(),
+                main_pid,
+                main_tid,
+                is_wow64,
+                &threads,
+                main_mods,
+            );
 
             // Terminate strictly the exact spawned process handle and drop Job Object before draining.
             unsafe {
@@ -1032,9 +2537,14 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
             break;
         }
 
+        let wait_ms: DWORD = match smoke_state {
+            SmokeState::Passive | SmokeState::Done => 50,
+            _ => 20,
+        };
+
         // SAFETY: DEBUG_EVENT is POD; zero-initialized before WaitForDebugEvent.
         let mut ev: DEBUG_EVENT = unsafe { std::mem::zeroed() };
-        let got = unsafe { WaitForDebugEvent(&mut ev, 50) };
+        let got = unsafe { WaitForDebugEvent(&mut ev, wait_ms) };
         if got == 0 {
             let err = unsafe { GetLastError() };
             if err == ERROR_SEM_TIMEOUT {
@@ -1094,11 +2604,25 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
                     path,
                     exec_ranges,
                 });
+
+                if ev.dw_process_id == main_pid {
+                    let main_live = threads.values().filter(|&&(p, _)| p == main_pid).count();
+                    telemetry.peak_thread_count = telemetry.peak_thread_count.max(main_live);
+                    sample_process_telemetry(
+                        proc_handle.raw(),
+                        job_handle_opt.as_ref().map(OwnedHandle::raw),
+                        &mut telemetry,
+                    );
+                }
             }
             CREATE_THREAD_DEBUG_EVENT => {
                 let info = unsafe { ev.u.create_thread };
                 if !info.h_thread.is_null() {
                     threads.insert(ev.dw_thread_id, (ev.dw_process_id, info.h_thread));
+                    if ev.dw_process_id == main_pid {
+                        let main_live = threads.values().filter(|&&(p, _)| p == main_pid).count();
+                        telemetry.peak_thread_count = telemetry.peak_thread_count.max(main_live);
+                    }
                 }
             }
             EXIT_THREAD_DEBUG_EVENT => {
@@ -1202,6 +2726,8 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
                 ) {
                     continue_status = DBG_CONTINUE;
                 } else if first_chance && !is_fatal_first_chance(code) {
+                    let fc_key = format!("{}(0x{code:08x})", exception_name(code));
+                    *first_chance_counts.entry(fc_key).or_insert(0) += 1;
                     last_first_chance = Some(FirstChanceSummary {
                         exception_code: format!("0x{code:08x}"),
                         exception_name: exception_name(code).to_string(),
@@ -1214,6 +2740,12 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
                     // Unhandled second-chance crash OR non-continuable fatal exception.
                     status = "crashed".to_string();
                     exit_code = Some(code);
+
+                    sample_process_telemetry(
+                        proc_handle.raw(),
+                        job_handle_opt.as_ref().map(OwnedHandle::raw),
+                        &mut telemetry,
+                    );
 
                     let target_proc = processes
                         .get(&ev.dw_process_id)
@@ -1238,35 +2770,49 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
                         None
                     };
 
+                    let cpp_exception_type = if code == CPP_EH_EXCEPTION {
+                        decode_msvc_cpp_exception(target_proc, &rec, ev_wow64)
+                    } else {
+                        None
+                    };
+
                     let dbghelp = init_dbghelp(target_proc, ev_mods);
-                    let (registers, stack_frames) = if let Some(&(_, h_thr)) =
-                        threads.get(&ev.dw_thread_id)
-                    {
-                        if let Some((ip, sp, bp, regs)) = capture_thread_regs(h_thr, ev_wow64) {
-                            let use_ip = if ip != 0 { ip } else { fault_addr };
-                            let frames = build_backtrace(
-                                target_proc,
-                                use_ip,
-                                sp,
-                                bp,
-                                ev_wow64,
-                                ev_mods,
-                                dbghelp.as_ref(),
-                            );
-                            (regs, frames)
+                    let mut effective_ip = fault_addr;
+                    let (registers, stack_frames) =
+                        if let Some(&(_, h_thr)) = threads.get(&ev.dw_thread_id) {
+                            if let Some((ip, sp, bp, regs, captured_ctx)) =
+                                capture_thread_context(h_thr, ev_wow64)
+                            {
+                                let use_ip = if ip != 0 { ip } else { fault_addr };
+                                effective_ip = use_ip;
+                                let frames = build_backtrace(
+                                    target_proc,
+                                    h_thr,
+                                    use_ip,
+                                    sp,
+                                    bp,
+                                    ev_wow64,
+                                    &captured_ctx,
+                                    ev_mods,
+                                    dbghelp.as_ref(),
+                                );
+                                (regs, frames)
+                            } else {
+                                (
+                                    BTreeMap::new(),
+                                    vec![make_frame(fault_addr, ev_mods, dbghelp.as_ref())],
+                                )
+                            }
                         } else {
                             (
                                 BTreeMap::new(),
                                 vec![make_frame(fault_addr, ev_mods, dbghelp.as_ref())],
                             )
-                        }
-                    } else {
-                        (
-                            BTreeMap::new(),
-                            vec![make_frame(fault_addr, ev_mods, dbghelp.as_ref())],
-                        )
-                    };
+                        };
                     drop(dbghelp);
+
+                    let (code_bytes_around_ip, fault_ip_byte_offset) =
+                        capture_code_bytes_around_ip(target_proc, effective_ip);
 
                     crash_report = Some(CrashReport {
                         exception_code: format!("0x{code:08x}"),
@@ -1277,6 +2823,9 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
                         fault_module: find_module(ev_mods, fault_addr)
                             .map(|m| m.format_offset(fault_addr)),
                         access_violation,
+                        code_bytes_around_ip,
+                        fault_ip_byte_offset,
+                        cpp_exception_type,
                         registers,
                         stack_frames,
                     });
@@ -1295,16 +2844,22 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
             }
             EXIT_PROCESS_DEBUG_EVENT => {
                 let info = unsafe { ev.u.exit_process };
+                if ev.dw_process_id == main_pid {
+                    // Sample live process & job telemetry while the exit event still holds the process open.
+                    sample_process_telemetry(
+                        proc_handle.raw(),
+                        job_handle_opt.as_ref().map(OwnedHandle::raw),
+                        &mut telemetry,
+                    );
+                    exit_code = Some(info.dw_exit_code);
+                    should_break = true;
+                }
                 processes.remove(&ev.dw_process_id);
                 process_is_wow64.remove(&ev.dw_process_id);
                 seen_initial_bp.remove(&ev.dw_process_id);
                 seen_wow64_bp.remove(&ev.dw_process_id);
                 if ev.dw_process_id != main_pid {
                     modules_by_pid.remove(&ev.dw_process_id);
-                }
-                if ev.dw_process_id == main_pid {
-                    exit_code = Some(info.dw_exit_code);
-                    should_break = true;
                 }
             }
             _ => {}
@@ -1324,11 +2879,18 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
         }
     }
 
-    // Drop Job Object first so any lingering descendants terminate before joining pipes/process handle.
-    drop(job_handle_opt.take());
+    // Final post-exit sample before closing Job Object & process handle.
     unsafe {
         let _ = WaitForSingleObject(proc_handle.raw(), 1000);
     }
+    sample_process_telemetry(
+        proc_handle.raw(),
+        job_handle_opt.as_ref().map(OwnedHandle::raw),
+        &mut telemetry,
+    );
+
+    // Drop Job Object so any lingering descendants terminate before joining pipes.
+    drop(job_handle_opt.take());
     drop(main_thread_handle);
     drop(proc_handle);
 
@@ -1344,6 +2906,34 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
     });
 
     let loaded_modules = modules_by_pid.remove(&main_pid).unwrap_or_default();
+    let local_modules_loaded = collect_local_modules(&loaded_modules, &opts.exe);
+
+    let assertions = opts.expect.as_ref().map(|exp| {
+        evaluate_expectations(
+            exp,
+            &status,
+            exit_code,
+            crash_report.as_ref(),
+            &stdout,
+            &stderr,
+            &loaded_modules,
+            smoke_capture.as_ref(),
+            &telemetry,
+        )
+    });
+
+    let triage = build_run_triage(
+        &status,
+        exit_code,
+        crash_report.as_ref(),
+        &hang_threads,
+        &first_chance_counts,
+        &preflight_anomalies,
+        local_modules_loaded,
+        assertions.as_ref(),
+        &telemetry,
+    );
+
     let loaded_module_count = loaded_modules.len();
     let loaded_modules_report = loaded_modules
         .into_iter()
@@ -1367,10 +2957,266 @@ fn run_probe_on_dedicated_thread(opts: &RunOptions) -> Result<RunReport> {
         crash_report,
         hang_threads,
         last_first_chance,
+        first_chance_counts,
+        triage,
+        telemetry,
+        smoke_capture,
+        assertions,
         stdout,
         stderr,
         debug_strings,
         loaded_module_count,
         loaded_modules: loaded_modules_report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn dbghelp64_struct_sizes_and_offsets_match_windows_sdk() {
+        assert_eq!(size_of::<ADDRESS64>(), 16);
+        assert_eq!(offset_of!(ADDRESS64, segment), 8);
+        assert_eq!(offset_of!(ADDRESS64, mode), 12);
+
+        assert_eq!(size_of::<KDHELP64>(), 112);
+        assert_eq!(offset_of!(KDHELP64, reserved0), 96);
+
+        assert_eq!(size_of::<STACKFRAME64>(), 264);
+        assert_eq!(offset_of!(STACKFRAME64, func_table_entry), 80);
+        assert_eq!(offset_of!(STACKFRAME64, params), 88);
+        assert_eq!(offset_of!(STACKFRAME64, far), 120);
+        assert_eq!(offset_of!(STACKFRAME64, reserved), 128);
+        assert_eq!(offset_of!(STACKFRAME64, kd_help), 152);
+
+        assert_eq!(size_of::<IMAGEHLP_LINEW64>(), 40);
+        assert_eq!(offset_of!(IMAGEHLP_LINEW64, key), 8);
+        assert_eq!(offset_of!(IMAGEHLP_LINEW64, line_number), 16);
+        assert_eq!(offset_of!(IMAGEHLP_LINEW64, file_name), 24);
+        assert_eq!(offset_of!(IMAGEHLP_LINEW64, address), 32);
+
+        assert_eq!(size_of::<FILETIME>(), 8);
+    }
+
+    #[test]
+    fn demangle_msvc_rtti_name_handles_std_and_custom_types() {
+        assert_eq!(
+            demangle_msvc_rtti_name(".?AVruntime_error@std@@"),
+            "std::runtime_error"
+        );
+        assert_eq!(
+            demangle_msvc_rtti_name(".?AUCustomError@engine@game@@"),
+            "game::engine::CustomError"
+        );
+        assert_eq!(demangle_msvc_rtti_name(".?AVSimpleErr@@"), "SimpleErr");
+        assert_eq!(demangle_msvc_rtti_name("int"), "int");
+    }
+
+    #[test]
+    fn decode_msvc_cpp_exception_x64_rva_and_x86_direct_ptrs() {
+        // 1. x64 RVA-based layout with image_base = 0x14000_0000
+        let image_base: u64 = 0x0000_0001_4000_0000;
+        let ti_addr = image_base + 0x1000;
+        let cta_rva: u32 = 0x2000;
+        let ct_rva: u32 = 0x3000;
+        let td_rva: u32 = 0x4000;
+
+        let mut mem_x64: HashMap<u64, Vec<u8>> = HashMap::new();
+        // _s_ThrowInfo: [attrs, unwind, fwd, pCatchableTypeArray]
+        let mut ti = [0u8; 16];
+        ti[12..16].copy_from_slice(&cta_rva.to_le_bytes());
+        mem_x64.insert(ti_addr, ti.to_vec());
+
+        // _s_CatchableTypeArray: [nCatchableTypes=1, array[0]=ct_rva]
+        let mut cta = [0u8; 8];
+        cta[0..4].copy_from_slice(&1u32.to_le_bytes());
+        cta[4..8].copy_from_slice(&ct_rva.to_le_bytes());
+        mem_x64.insert(image_base + u64::from(cta_rva), cta.to_vec());
+
+        // _s_CatchableType: [props=0, pType=td_rva]
+        let mut ct = [0u8; 8];
+        ct[4..8].copy_from_slice(&td_rva.to_le_bytes());
+        mem_x64.insert(image_base + u64::from(ct_rva), ct.to_vec());
+
+        // TypeDescriptor name at td_addr + 16
+        mem_x64.insert(
+            image_base + u64::from(td_rva) + 16,
+            b".?AVout_of_range@std@@\0".to_vec(),
+        );
+
+        let mut rec_x64: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        rec_x64.exception_code = CPP_EH_EXCEPTION;
+        rec_x64.number_parameters = 4;
+        rec_x64.exception_information[0] = 0x1993_0520;
+        rec_x64.exception_information[2] = ti_addr as usize;
+        rec_x64.exception_information[3] = image_base as usize;
+
+        let decoded_x64 = decode_msvc_cpp_exception_with(&rec_x64, false, |addr, _len| {
+            mem_x64.get(&addr).cloned()
+        });
+        assert_eq!(decoded_x64.as_deref(), Some("std::out_of_range"));
+
+        // 2. x86 WOW64 direct 32-bit pointer layout (no image_base)
+        let ti32: u32 = 0x0041_1000;
+        let cta32: u32 = 0x0041_2000;
+        let ct32: u32 = 0x0041_3000;
+        let td32: u32 = 0x0041_4000;
+
+        let mut mem_x86: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut ti_b = [0u8; 16];
+        ti_b[12..16].copy_from_slice(&cta32.to_le_bytes());
+        mem_x86.insert(u64::from(ti32), ti_b.to_vec());
+
+        let mut cta_b = [0u8; 8];
+        cta_b[0..4].copy_from_slice(&1u32.to_le_bytes());
+        cta_b[4..8].copy_from_slice(&ct32.to_le_bytes());
+        mem_x86.insert(u64::from(cta32), cta_b.to_vec());
+
+        let mut ct_b = [0u8; 8];
+        ct_b[4..8].copy_from_slice(&td32.to_le_bytes());
+        mem_x86.insert(u64::from(ct32), ct_b.to_vec());
+
+        // TypeDescriptor name at td_addr + 8 on x86
+        mem_x86.insert(u64::from(td32) + 8, b".?AUVulkanFatal@recomp@@\0".to_vec());
+
+        let mut rec_x86: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        rec_x86.exception_code = CPP_EH_EXCEPTION;
+        rec_x86.number_parameters = 3;
+        rec_x86.exception_information[0] = 0x1993_0520;
+        rec_x86.exception_information[2] = ti32 as usize;
+
+        let decoded_x86 = decode_msvc_cpp_exception_with(&rec_x86, true, |addr, _len| {
+            mem_x86.get(&addr).cloned()
+        });
+        assert_eq!(decoded_x86.as_deref(), Some("recomp::VulkanFatal"));
+
+        // 3. Page-boundary TypeDescriptor fallback: 256-byte read crosses unmapped page end -> returns None,
+        //    page-clamped read (remaining bytes to 0x1000 boundary) succeeds!
+        let td_near_end_rva: u32 = 0x4FD0; // td_addr + 16 = 0x4FE0 -> only 0x20 (32) bytes left in page
+        let mut mem_page: HashMap<u64, Vec<u8>> = HashMap::new();
+        mem_page.insert(ti_addr, ti.to_vec());
+        mem_page.insert(image_base + u64::from(cta_rva), cta.to_vec());
+        let mut ct_near = [0u8; 8];
+        ct_near[4..8].copy_from_slice(&td_near_end_rva.to_le_bytes());
+        mem_page.insert(image_base + u64::from(ct_rva), ct_near.to_vec());
+        let page_end = image_base + 0x5000;
+        let name_near_addr = image_base + u64::from(td_near_end_rva) + 16;
+        mem_page.insert(name_near_addr, b".?AVbad_alloc@std@@\0".to_vec());
+
+        let decoded_page = decode_msvc_cpp_exception_with(&rec_x64, false, |addr, len| {
+            // Simulate Win32 ReadProcessMemory ERROR_PARTIAL_COPY when crossing unmapped page_end.
+            if addr < page_end && addr.saturating_add(len as u64) > page_end {
+                return None;
+            }
+            mem_page.get(&addr).cloned()
+        });
+        assert_eq!(decoded_page.as_deref(), Some("std::bad_alloc"));
+
+        // 4. Corrupt/null pointers return None safely
+        let mut rec_bad: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        rec_bad.exception_code = CPP_EH_EXCEPTION;
+        rec_bad.number_parameters = 4;
+        assert_eq!(
+            decode_msvc_cpp_exception_with(&rec_bad, false, |_, _| None),
+            None
+        );
+    }
+
+    #[test]
+    fn env_block_injects_all_audio_silence_vars_when_muted() {
+        let block = build_environment_block(false, &BTreeMap::new());
+        let text = String::from_utf16_lossy(&block);
+        let entries: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        assert!(entries.contains(&"SDL_AUDIODRIVER=dummy"));
+        assert!(entries.contains(&"SDL_AUDIO_DRIVER=dummy"));
+        assert!(entries.contains(&"ALSOFT_DRIVERS=null"));
+        assert!(entries.contains(&"PULSE_SERVER=none"));
+    }
+
+    #[test]
+    fn triage_classifies_loader_crash_timeout_and_assertions_deterministically() {
+        let empty_fc = BTreeMap::new();
+        let telem = ProcessTelemetry::default();
+
+        // Loader missing DLL
+        let loader_t = build_run_triage(
+            "crashed",
+            Some(STATUS_DLL_NOT_FOUND),
+            None,
+            &[],
+            &empty_fc,
+            &[],
+            vec!["d3d9.dll".into()],
+            None,
+            &telem,
+        );
+        assert_eq!(loader_t.verdict, "loader_error");
+        assert_eq!(loader_t.category, "LOADER_MISSING_DLL");
+        assert_eq!(loader_t.local_modules_loaded, vec!["d3d9.dll"]);
+        assert!(loader_t.hints.len() <= MAX_TRIAGE_HINTS);
+
+        // Null deref write
+        let crash_write = CrashReport {
+            exception_code: "0xc0000005".into(),
+            exception_name: "EXCEPTION_ACCESS_VIOLATION".into(),
+            first_chance: false,
+            thread_id: 1,
+            fault_address: "0x00007ff700001234".into(),
+            fault_module: Some("game.exe+0x1234".into()),
+            access_violation: Some(AccessViolationInfo {
+                operation: "write".into(),
+                target_address: "0x0000000000000018".into(),
+            }),
+            code_bytes_around_ip: Some("89 41 18".into()),
+            fault_ip_byte_offset: Some(0),
+            cpp_exception_type: None,
+            registers: BTreeMap::new(),
+            stack_frames: Vec::new(),
+        };
+        let t_write = build_run_triage(
+            "crashed",
+            Some(EXCEPTION_ACCESS_VIOLATION),
+            Some(&crash_write),
+            &[],
+            &empty_fc,
+            &[],
+            Vec::new(),
+            None,
+            &telem,
+        );
+        assert_eq!(t_write.verdict, "crashed");
+        assert_eq!(t_write.category, "NULL_DEREF_WRITE");
+
+        // C++ unhandled exception
+        let crash_cpp = CrashReport {
+            exception_code: "0xe06d7363".into(),
+            exception_name: "CPP_EH_EXCEPTION".into(),
+            first_chance: false,
+            thread_id: 1,
+            fault_address: "0x00007ffb00001000".into(),
+            fault_module: Some("KERNELBASE.dll+0x1000".into()),
+            access_violation: None,
+            code_bytes_around_ip: None,
+            fault_ip_byte_offset: None,
+            cpp_exception_type: Some("std::runtime_error".into()),
+            registers: BTreeMap::new(),
+            stack_frames: Vec::new(),
+        };
+        let t_cpp = build_run_triage(
+            "crashed",
+            Some(CPP_EH_EXCEPTION),
+            Some(&crash_cpp),
+            &[],
+            &empty_fc,
+            &[],
+            Vec::new(),
+            None,
+            &telem,
+        );
+        assert_eq!(t_cpp.verdict, "crashed");
+        assert_eq!(t_cpp.category, "CPP_UNHANDLED_EXCEPTION");
+        assert!(t_cpp.hints.iter().any(|h| h.contains("std::runtime_error")));
+    }
 }
