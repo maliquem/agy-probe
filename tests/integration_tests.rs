@@ -582,7 +582,7 @@ fn mcp_newline_and_content_length_framing() {
 
     let r_list: Value = serde_json::from_str(lines[2]).unwrap();
     let tools = r_list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 7);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -591,7 +591,9 @@ fn mcp_newline_and_content_length_framing() {
             "probe_run",
             "probe_window",
             "probe_ui_tree",
-            "probe_ui_act"
+            "probe_ui_act",
+            "probe_dir_audit",
+            "probe_ui_batch"
         ]
     );
 
@@ -626,6 +628,8 @@ fn mcp_newline_and_content_length_framing() {
     assert!(framed_str.contains("\"probe_window\""));
     assert!(framed_str.contains("\"probe_ui_tree\""));
     assert!(framed_str.contains("\"probe_ui_act\""));
+    assert!(framed_str.contains("\"probe_dir_audit\""));
+    assert!(framed_str.contains("\"probe_ui_batch\""));
 }
 
 #[test]

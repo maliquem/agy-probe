@@ -1,6 +1,6 @@
 [package]
 name = "agy-probe"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "Pure-Rust headless Win32 crash, PE binary, offscreen window & focusless UIA inspector + MCP server"
 
