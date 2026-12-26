@@ -270,6 +270,26 @@ fn synthetic_golden_png_diff_identical_partial_and_mismatch() {
     assert_eq!(mismatch.golden_size, [80, 60]);
     assert_eq!(mismatch.diff_bbox, None);
     assert_eq!(mismatch.diff_png, None);
+
+    // 4. Tolerance handling: small delta <= tolerance yields 0 changed pixels, delta > tolerance is flagged
+    let mut noisy = golden.clone();
+    for y in 20..24u32 {
+        for x in 30..35u32 {
+            let idx = ((y * w + x) * 4) as usize;
+            noisy[idx] = noisy[idx].saturating_add(5);
+        }
+    }
+    let within_tol =
+        compare_rgba_to_png(&noisy, w, h, &golden_path, None, 5).expect("within tolerance");
+    assert_eq!(within_tol.changed_pixel_ratio, 0.0);
+    assert_eq!(within_tol.diff_bbox, None);
+    assert_eq!(within_tol.tolerance, 5);
+
+    let above_tol =
+        compare_rgba_to_png(&noisy, w, h, &golden_path, None, 4).expect("above tolerance");
+    assert!(above_tol.changed_pixel_ratio > 0.0);
+    assert_eq!(above_tol.diff_bbox, Some([30, 20, 5, 4]));
+    assert_eq!(above_tol.tolerance, 4);
 }
 
 #[test]
@@ -386,24 +406,61 @@ fn live_hidden_window_metadata_client_crop_self_diff_and_motion() {
     assert_eq!(diff.changed_pixel_ratio, 0.0);
     assert_eq!(diff.dhash_hamming, 0);
 
-    // 3. Also exercise ui_fixture with wait_for_window_ms by pid
-    let fixture2 = UiFixtureGuard::spawn("ui_fixture");
-    let rep2 = window::inspect_window_ex(&WindowInspectOptionsEx {
+    // 3. In-memory motion_check_ms and compare_with_png WITHOUT capture_png must still run
+    let rep_inmem = window::inspect_window_ex(&WindowInspectOptionsEx {
         base: WindowInspectOptions {
-            pid: Some(fixture2.pid),
+            hwnd: Some(fixture.hwnd_hex.clone()),
+            ..Default::default()
+        },
+        client_only: true,
+        compare_with_png: Some(tmp.path().join("client.png")),
+        motion_check_ms: Some(60),
+        ..Default::default()
+    })
+    .expect("in-memory compare+motion without capture_png");
+    let cap_im = rep_inmem.capture.expect("in-memory capture");
+    assert_eq!(cap_im.png_path, "");
+    assert!(cap_im.client_cropped);
+    assert_eq!(cap_im.golden_diff.expect("in-mem diff").rmse, 0.0);
+    assert!(cap_im.motion.expect("in-mem motion").is_frozen);
+
+    // 4. Real wait_for_window_ms polling test: spawn ui_fixture WITHOUT waiting on READY first
+    let mut raw_child = Command::new(self_exe_path())
+        .args(["__self-test", "ui_fixture"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn raw ui_fixture");
+    let raw_pid = raw_child.id();
+
+    let wait_res = window::inspect_window_ex(&WindowInspectOptionsEx {
+        base: WindowInspectOptions {
+            pid: Some(raw_pid),
             include_hidden: Some(true),
             ..Default::default()
         },
-        wait_for_window_ms: Some(2000),
+        wait_for_window_ms: Some(3000),
+        motion_check_ms: Some(50),
         ..Default::default()
-    })
-    .expect("wait_for_window_ms by pid");
-    assert!(rep2.count >= 1);
-    assert!(rep2.windows.iter().any(|w| w.hwnd_hex == fixture2.hwnd_hex));
+    });
+
+    // Always clean up raw_child even if assertions fail.
+    let _ = raw_child.kill();
+    let _ = raw_child.wait();
+
+    let rep2 = wait_res.expect("wait_for_window_ms should find drawable window");
+    assert!(
+        rep2.windows.iter().any(|w| w.rect[2] > 0 && w.rect[3] > 0),
+        "expected non-zero window after wait_for_window_ms: {:?}",
+        rep2.windows
+    );
+    let cap2 = rep2.capture.expect("capture after wait_for_window_ms");
+    assert!(cap2.width > 0 && cap2.height > 0);
+    assert!(cap2.motion.expect("motion after wait").is_frozen);
 
     // Zero focus theft check
     let fg_after = unsafe { GetForegroundWindow() } as usize;
     assert_ne!(fg_after, fixture.hwnd_usize);
-    assert_ne!(fg_after, fixture2.hwnd_usize);
     let _ = fg_before;
 }
