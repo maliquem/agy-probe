@@ -4,15 +4,142 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use image::{ColorType, save_buffer_with_format, ImageFormat};
+use image::{ColorType, ImageFormat, save_buffer_with_format};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::win32_ffi::*;
 use crate::{ProbeError, Result};
+
+#[path = "vision_metrics.rs"]
+pub mod metrics;
+
+pub use metrics::{ImageDiffReport, LetterboxInfo, MotionReport, PixelMetrics};
+
+// Local user32 declarations kept inside window.rs so win32_ffi.rs remains untouched.
+type HMONITOR = *mut c_void;
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> UINT;
+
+const GWL_STYLE: i32 = -16;
+const GWL_EXSTYLE: i32 = -20;
+const WS_CAPTION_FLAG: u32 = 0x00C0_0000;
+const WS_POPUP_FLAG: u32 = 0x8000_0000;
+const WS_EX_TOPMOST_FLAG: u32 = 0x0000_0008;
+const MONITOR_DEFAULTTONEAREST: DWORD = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MONITORINFO {
+    cb_size: DWORD,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<Self>() as DWORD,
+            rc_monitor: RECT::default(),
+            rc_work: RECT::default(),
+            dw_flags: 0,
+        }
+    }
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetWindowLongW(hwnd: HWND, n_index: i32) -> LONG;
+    fn IsZoomed(hwnd: HWND) -> BOOL;
+    fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
+    fn MonitorFromWindow(hwnd: HWND, dw_flags: DWORD) -> HMONITOR;
+    fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+}
+
+fn get_dpi_for_window(hwnd: HWND) -> Option<u32> {
+    static FN_PTR: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+    let func = *FN_PTR.get_or_init(|| {
+        let user32_wide = to_wide_null("user32.dll");
+        // SAFETY: user32.dll is loaded in this module; lookup is read-only.
+        unsafe {
+            let hmod = GetModuleHandleW(user32_wide.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, GetDpiForWindowFn>(proc))
+            }
+        }
+    });
+    let f = func?;
+    // SAFETY: f is user32!GetDpiForWindow called on a candidate HWND.
+    let dpi = unsafe { f(hwnd) };
+    if dpi > 0 { Some(dpi) } else { None }
+}
+
+fn canonical_aspect_ratio(width: i32, height: i32) -> Option<String> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    const KNOWN: &[(f64, &str, f64)] = &[
+        (16.0 / 9.0, "16:9", 0.03),
+        (16.0 / 10.0, "16:10", 0.03),
+        (4.0 / 3.0, "4:3", 0.03),
+        (5.0 / 4.0, "5:4", 0.03),
+        (3.0 / 2.0, "3:2", 0.03),
+        (21.0 / 9.0, "21:9", 0.08),
+        (32.0 / 9.0, "32:9", 0.08),
+        (1.0, "1:1", 0.02),
+        (9.0 / 16.0, "9:16", 0.03),
+        (3.0 / 4.0, "3:4", 0.03),
+    ];
+    for &(target, label, tol) in KNOWN {
+        if (ratio - target).abs() <= tol {
+            return Some(label.to_string());
+        }
+    }
+    Some(format!("{ratio:.2}:1"))
+}
+
+fn detect_window_mode(hwnd: HWND, iconic: bool, wr: &RECT, style: u32) -> String {
+    if iconic {
+        return "minimized".to_string();
+    }
+    // SAFETY: Read-only user32 window placement query.
+    if unsafe { IsZoomed(hwnd) } != 0 {
+        return "maximized".to_string();
+    }
+    // SAFETY: Read-only monitor geometry query.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.is_null() {
+        let mut mi = MONITORINFO::default();
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            let covers_monitor = wr.left <= mi.rc_monitor.left + 1
+                && wr.top <= mi.rc_monitor.top + 1
+                && wr.right >= mi.rc_monitor.right - 1
+                && wr.bottom >= mi.rc_monitor.bottom - 1;
+            let has_caption = (style & WS_CAPTION_FLAG) == WS_CAPTION_FLAG;
+            if covers_monitor && !has_caption {
+                return "borderless_fullscreen".to_string();
+            }
+        }
+    }
+    let has_popup = (style & WS_POPUP_FLAG) != 0;
+    let has_caption = (style & WS_CAPTION_FLAG) == WS_CAPTION_FLAG;
+    if has_popup && !has_caption {
+        "popup".to_string()
+    } else {
+        "windowed".to_string()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PostMessageOptions {
@@ -46,6 +173,24 @@ pub struct WindowInspectOptions {
     pub check_agy_vision: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct WindowInspectOptionsEx {
+    #[serde(flatten)]
+    pub base: WindowInspectOptions,
+    #[serde(default)]
+    pub client_only: bool,
+    #[serde(default)]
+    pub compare_with_png: Option<PathBuf>,
+    #[serde(default)]
+    pub diff_png: Option<PathBuf>,
+    #[serde(default)]
+    pub diff_tolerance: Option<u8>,
+    #[serde(default)]
+    pub motion_check_ms: Option<u64>,
+    #[serde(default)]
+    pub wait_for_window_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WindowReport {
     pub count: usize,
@@ -70,6 +215,15 @@ pub struct WindowInfo {
     pub hung: bool,
     pub rect: [i32; 4],
     pub client_size: [i32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    pub window_mode: String,
+    pub topmost: bool,
+    pub client_origin_screen: [i32; 2],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +236,13 @@ pub struct CaptureInfo {
     pub std_luma: f64,
     pub blank_or_solid: bool,
     pub print_window_flags: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<PixelMetrics>,
+    pub client_cropped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub golden_diff: Option<ImageDiffReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<MotionReport>,
 }
 
 struct EnumState {
@@ -143,6 +304,22 @@ pub(crate) fn read_window_info(hwnd: HWND) -> WindowInfo {
     let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
     let mut cr = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut cr) };
+    let mut client_pt = POINT { x: 0, y: 0 };
+    let client_origin_screen = if unsafe { ClientToScreen(hwnd, &mut client_pt) } != 0 {
+        [client_pt.x, client_pt.y]
+    } else {
+        [wr.left, wr.top]
+    };
+
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let topmost = (ex_style & WS_EX_TOPMOST_FLAG) != 0;
+    let window_mode = detect_window_mode(hwnd, iconic, &wr, style);
+    let client_w = cr.right - cr.left;
+    let client_h = cr.bottom - cr.top;
+    let aspect_ratio = canonical_aspect_ratio(client_w, client_h);
+    let dpi = get_dpi_for_window(hwnd);
+    let process_name = query_process_image_basename(pid);
 
     WindowInfo {
         hwnd_hex: format!("0x{:x}", hwnd as usize),
@@ -154,7 +331,13 @@ pub(crate) fn read_window_info(hwnd: HWND) -> WindowInfo {
         iconic,
         hung,
         rect: [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top],
-        client_size: [cr.right - cr.left, cr.bottom - cr.top],
+        client_size: [client_w, client_h],
+        process_name,
+        dpi,
+        aspect_ratio,
+        window_mode,
+        topmost,
+        client_origin_screen,
     }
 }
 
@@ -239,7 +422,14 @@ impl Drop for SelectedObjGuard {
     }
 }
 
-pub(crate) fn capture_window_offscreen(hwnd: HWND, info: &WindowInfo, out_path: &Path) -> Result<CaptureInfo> {
+/// Captures a window offscreen via `PrintWindow` into a tightly packed RGBA8 buffer.
+/// When `client_only` is true, crops the DIB to the client rect using `ClientToScreen` minus window rect.
+/// Returns `(rgba, width, height, print_window_flags, client_cropped)`.
+pub(crate) fn capture_window_rgba(
+    hwnd: HWND,
+    info: &WindowInfo,
+    client_only: bool,
+) -> Result<(Vec<u8>, u32, u32, u32, bool)> {
     let w_i32 = info.rect[2];
     let h_i32 = info.rect[3];
     if w_i32 <= 0 || h_i32 <= 0 {
@@ -337,28 +527,58 @@ pub(crate) fn capture_window_offscreen(hwnd: HWND, info: &WindowInfo, out_path: 
 
     // SAFETY: CreateDIBSection allocated `byte_len` contiguous bytes at `bits_ptr` and remains valid while `_bmp_guard` lives.
     let bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, byte_len) };
-    let mut rgba = vec![0u8; byte_len];
-    let mut sum_luma = 0.0f64;
-    let mut sum_luma_sq = 0.0f64;
 
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-        let b = src[0];
-        let g = src[1];
-        let r = src[2];
-        dst[0] = r;
-        dst[1] = g;
-        dst[2] = b;
-        dst[3] = 255;
-        let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
-        sum_luma += luma;
-        sum_luma_sq += luma * luma;
+    if client_only && info.client_size[0] > 0 && info.client_size[1] > 0 {
+        let dx = (info.client_origin_screen[0] - info.rect[0]).max(0) as u32;
+        let dy = (info.client_origin_screen[1] - info.rect[1]).max(0) as u32;
+        if dx < width && dy < height {
+            let cw = (info.client_size[0] as u32).min(width - dx);
+            let ch = (info.client_size[1] as u32).min(height - dy);
+            if cw > 0 && ch > 0 {
+                let mut cropped = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                let src_stride = (width as usize) * 4;
+                let dst_stride = (cw as usize) * 4;
+                for y in 0..ch as usize {
+                    let src_row_off = (dy as usize + y) * src_stride + (dx as usize) * 4;
+                    let dst_row_off = y * dst_stride;
+                    for (src, dst) in bgra[src_row_off..src_row_off + dst_stride]
+                        .chunks_exact(4)
+                        .zip(cropped[dst_row_off..dst_row_off + dst_stride].chunks_exact_mut(4))
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
+                }
+                return Ok((cropped, cw, ch, used_flags, true));
+            }
+        }
     }
 
-    let n = pixel_count as f64;
-    let mean_luma = sum_luma / n;
-    let variance = (sum_luma_sq / n - mean_luma * mean_luma).max(0.0);
-    let std_luma = variance.sqrt();
-    let blank_or_solid = std_luma < 1.0;
+    let mut rgba = vec![0u8; byte_len];
+    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+
+    Ok((rgba, width, height, used_flags, false))
+}
+
+/// Captures a window offscreen to `out_path` with full telemetry, optional client crop,
+/// golden PNG comparison, and optional motion check.
+pub(crate) fn capture_window_offscreen_ex(
+    hwnd: HWND,
+    info: &WindowInfo,
+    out_path: &Path,
+    opts: &WindowInspectOptionsEx,
+) -> Result<CaptureInfo> {
+    let (rgba, width, height, used_flags, client_cropped) =
+        capture_window_rgba(hwnd, info, opts.client_only)?;
+
+    let pixel_metrics = metrics::compute_pixel_metrics(&rgba, width, height);
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -367,21 +587,77 @@ pub(crate) fn capture_window_offscreen(hwnd: HWND, info: &WindowInfo, out_path: 
     }
     save_buffer_with_format(out_path, &rgba, width, height, ColorType::Rgba8, ImageFormat::Png)?;
 
+    let golden_diff = if let Some(ref golden_path) = opts.compare_with_png {
+        let tol = opts.diff_tolerance.unwrap_or(0);
+        Some(metrics::compare_rgba_to_png(
+            &rgba,
+            width,
+            height,
+            golden_path,
+            opts.diff_png.as_deref(),
+            tol,
+        )?)
+    } else {
+        None
+    };
+
+    let motion = if let Some(raw_ms) = opts.motion_check_ms {
+        let interval_ms = raw_ms.clamp(50, 3000);
+        thread::sleep(Duration::from_millis(interval_ms));
+        let fresh_info = read_window_info(hwnd);
+        if let Ok((frame_b, wb, hb, _, _)) =
+            capture_window_rgba(hwnd, &fresh_info, opts.client_only)
+        {
+            if wb == width && hb == height {
+                let mut rep = metrics::compute_frame_motion(&rgba, &frame_b, width, height);
+                rep.interval_ms = Some(interval_ms);
+                Some(rep)
+            } else {
+                Some(MotionReport {
+                    changed_pixel_ratio: 1.0,
+                    mean_abs_delta: 0.0,
+                    dhash_hamming: 0,
+                    is_frozen: false,
+                    interval_ms: Some(interval_ms),
+                })
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(CaptureInfo {
         hwnd_hex: info.hwnd_hex.clone(),
         png_path: out_path.display().to_string(),
         width,
         height,
-        mean_luma: (mean_luma * 100.0).round() / 100.0,
-        std_luma: (std_luma * 100.0).round() / 100.0,
-        blank_or_solid,
+        mean_luma: pixel_metrics.mean_luma,
+        std_luma: pixel_metrics.std_luma,
+        blank_or_solid: pixel_metrics.blank_or_solid,
         print_window_flags: used_flags,
+        metrics: Some(pixel_metrics),
+        client_cropped,
+        golden_diff,
+        motion,
     })
+}
+
+pub(crate) fn capture_window_offscreen(
+    hwnd: HWND,
+    info: &WindowInfo,
+    out_path: &Path,
+) -> Result<CaptureInfo> {
+    capture_window_offscreen_ex(hwnd, info, out_path, &WindowInspectOptionsEx::default())
 }
 
 fn find_agy_vision_exe() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("USERPROFILE") {
-        let cand = PathBuf::from(home).join(".cargo").join("bin").join("agy-vision.exe");
+        let cand = PathBuf::from(home)
+            .join(".cargo")
+            .join("bin")
+            .join("agy-vision.exe");
         if cand.is_file() {
             return Some(cand);
         }
@@ -524,17 +800,19 @@ pub(crate) fn find_matching_windows(
     }
 }
 
-/// Enumerates matching Win32 windows without stealing focus, optionally captures an offscreen PNG
-/// via `PrintWindow`, posts isolated window messages, and optionally runs `agy-vision check-l10n`.
-pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
-    let do_close = opts.close || opts.post_message.as_ref().is_some_and(|p| p.close);
-    let do_vk = opts
+/// Enumerates matching Win32 windows without stealing focus, optionally waits for a window to appear,
+/// captures an offscreen PNG via `PrintWindow` (with pixel telemetry, client crop, golden diff, and
+/// motion check), posts isolated window messages, and optionally runs `agy-vision check-l10n`.
+pub fn inspect_window_ex(opts: &WindowInspectOptionsEx) -> Result<WindowReport> {
+    let base = &opts.base;
+    let do_close = base.close || base.post_message.as_ref().is_some_and(|p| p.close);
+    let do_vk = base
         .vk_code
-        .or_else(|| opts.post_message.as_ref().and_then(|p| p.vk_code));
-    let has_filter = opts.pid.is_some()
-        || opts.hwnd.is_some()
-        || opts.title_contains.is_some()
-        || opts.class_contains.is_some();
+        .or_else(|| base.post_message.as_ref().and_then(|p| p.vk_code));
+    let has_filter = base.pid.is_some()
+        || base.hwnd.is_some()
+        || base.title_contains.is_some()
+        || base.class_contains.is_some();
 
     if (do_close || do_vk.is_some()) && !has_filter {
         return Err(ProbeError::InvalidArg(
@@ -542,13 +820,21 @@ pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
         ));
     }
 
-    let matched = find_matching_windows(
-        opts.hwnd.as_deref(),
-        opts.pid,
-        opts.title_contains.as_deref(),
-        opts.class_contains.as_deref(),
-        opts.include_hidden,
-    )?;
+    let wait_ms = opts.wait_for_window_ms.unwrap_or(0).min(30_000);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let matched = loop {
+        let found = find_matching_windows(
+            base.hwnd.as_deref(),
+            base.pid,
+            base.title_contains.as_deref(),
+            base.class_contains.as_deref(),
+            base.include_hidden,
+        )?;
+        if !found.is_empty() || wait_ms == 0 || Instant::now() >= deadline {
+            break found;
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
 
     let target = matched
         .iter()
@@ -557,12 +843,12 @@ pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
 
     let mut capture = None;
     let mut agy_vision = None;
-    if let Some(ref png_path) = opts.capture_png {
+    if let Some(ref png_path) = base.capture_png {
         let (hwnd, info) = target.ok_or_else(|| {
             ProbeError::NotFound("no matching window found to capture".into())
         })?;
-        let cap = capture_window_offscreen(*hwnd, info, png_path)?;
-        if opts.check_agy_vision {
+        let cap = capture_window_offscreen_ex(*hwnd, info, png_path, opts)?;
+        if base.check_agy_vision {
             agy_vision = Some(run_agy_vision_l10n(png_path));
         }
         capture = Some(cap);
@@ -603,5 +889,14 @@ pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
         capture,
         actions,
         agy_vision,
+    })
+}
+
+/// Enumerates matching Win32 windows without stealing focus, optionally captures an offscreen PNG
+/// via `PrintWindow`, posts isolated window messages, and optionally runs `agy-vision check-l10n`.
+pub fn inspect_window(opts: &WindowInspectOptions) -> Result<WindowReport> {
+    inspect_window_ex(&WindowInspectOptionsEx {
+        base: opts.clone(),
+        ..Default::default()
     })
 }
