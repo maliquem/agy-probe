@@ -1226,7 +1226,15 @@ where
 
     // TypeDescriptor: { pVFTable (ptr), spare (ptr), char name[] }
     let name_offset: u64 = if is_wow64 { 8 } else { 16 };
-    let name_bytes = read_mem(td_addr.checked_add(name_offset)?, 256)?;
+    let name_addr = td_addr.checked_add(name_offset)?;
+    let name_bytes = read_mem(name_addr, 256).or_else(|| {
+        let page_rem = (0x1000 - (name_addr & 0xFFF)).min(256) as usize;
+        if page_rem > 0 {
+            read_mem(name_addr, page_rem)
+        } else {
+            None
+        }
+    })?;
     let nul_pos = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
     if nul_pos == 0 {
         return None;
@@ -2356,7 +2364,7 @@ fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
         SmokeState::Passive
     };
 
-    let mut last_window_poll = started - Duration::from_millis(100);
+    let mut last_window_poll: Option<Instant> = None;
     let mut last_audio_mute = started;
     let mut last_telemetry_sample = started;
     let mut window_detected = false;
@@ -2382,8 +2390,10 @@ fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
         }
 
         // Passive or active target window detection + non-blocking smoke driver state machine
-        if !window_detected && now.duration_since(last_window_poll) >= Duration::from_millis(25) {
-            last_window_poll = now;
+        if !window_detected
+            && last_window_poll.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(25))
+        {
+            last_window_poll = Some(now);
             if let Some((hwnd, info)) = find_primary_pid_window(main_pid) {
                 window_detected = true;
                 telemetry.window_appeared_ms = Some(started.elapsed().as_millis() as u64);
@@ -2468,9 +2478,10 @@ fn run_probe_on_dedicated_thread(opts: &RunOptionsEx) -> Result<RunReport> {
                     } else {
                         let tmp_png = std::env::temp_dir()
                             .join(format!("agy-probe-smoke-{main_pid}.png"));
-                        if let Ok(cap) =
+                        if let Ok(mut cap) =
                             window::capture_window_offscreen(active_hwnd, &fresh_info, &tmp_png)
                         {
+                            cap.png_path.clear();
                             smoke_capture = Some(cap);
                         }
                         let _ = std::fs::remove_file(&tmp_png);
@@ -3081,7 +3092,29 @@ mod tests {
         });
         assert_eq!(decoded_x86.as_deref(), Some("recomp::VulkanFatal"));
 
-        // 3. Corrupt/null pointers return None safely
+        // 3. Page-boundary TypeDescriptor fallback: 256-byte read crosses unmapped page end -> returns None,
+        //    page-clamped read (remaining bytes to 0x1000 boundary) succeeds!
+        let td_near_end_rva: u32 = 0x4FD0; // td_addr + 16 = 0x4FE0 -> only 0x20 (32) bytes left in page
+        let mut mem_page: HashMap<u64, Vec<u8>> = HashMap::new();
+        mem_page.insert(ti_addr, ti.to_vec());
+        mem_page.insert(image_base + u64::from(cta_rva), cta.to_vec());
+        let mut ct_near = [0u8; 8];
+        ct_near[4..8].copy_from_slice(&td_near_end_rva.to_le_bytes());
+        mem_page.insert(image_base + u64::from(ct_rva), ct_near.to_vec());
+        let page_end = image_base + 0x5000;
+        let name_near_addr = image_base + u64::from(td_near_end_rva) + 16;
+        mem_page.insert(name_near_addr, b".?AVbad_alloc@std@@\0".to_vec());
+
+        let decoded_page = decode_msvc_cpp_exception_with(&rec_x64, false, |addr, len| {
+            // Simulate Win32 ReadProcessMemory ERROR_PARTIAL_COPY when crossing unmapped page_end.
+            if addr < page_end && addr.saturating_add(len as u64) > page_end {
+                return None;
+            }
+            mem_page.get(&addr).cloned()
+        });
+        assert_eq!(decoded_page.as_deref(), Some("std::bad_alloc"));
+
+        // 4. Corrupt/null pointers return None safely
         let mut rec_bad: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
         rec_bad.exception_code = CPP_EH_EXCEPTION;
         rec_bad.number_parameters = 4;
